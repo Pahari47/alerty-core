@@ -8,6 +8,7 @@ from alertify.db.models.enums import (
     MemberRole,
     MonitorStatus,
     NotificationStatus,
+    ScheduleType,
 )
 from alertify.db.models.identity import ApiKey, User, Workspace, WorkspaceMember
 from alertify.db.models.monitoring import Incident, Monitor, Ping, Project
@@ -27,6 +28,7 @@ __all__ = [
     "NotificationStatus",
     "Ping",
     "Project",
+    "ScheduleType",
     "User",
     "Workspace",
     "WorkspaceMember",

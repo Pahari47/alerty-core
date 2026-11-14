@@ -80,8 +80,12 @@ erDiagram
         string name
         string check_type
         string status
-        int interval_seconds
+        string schedule_type
+        int interval_seconds "nullable"
+        string cron_expression "nullable"
+        string timezone "nullable"
         int grace_period_seconds
+        array tags
         string ping_token UK
         timestamptz next_expected_at "nullable"
         timestamptz last_ping_at "nullable"

@@ -14,6 +14,11 @@ class CheckType(StrEnum):
     HEARTBEAT = "heartbeat"
 
 
+class ScheduleType(StrEnum):
+    INTERVAL = "interval"
+    CRON = "cron"
+
+
 class MonitorStatus(StrEnum):
     NEW = "new"
     UP = "up"
@@ -31,6 +36,8 @@ class EventType(StrEnum):
     PING_RECEIVED = "ping.received"
     MONITOR_DOWN = "monitor.down"
     MONITOR_RECOVERED = "monitor.recovered"
+    MONITOR_PAUSED = "monitor.paused"
+    MONITOR_RESUMED = "monitor.resumed"
 
 
 class NotificationStatus(StrEnum):

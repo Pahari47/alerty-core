@@ -4,6 +4,7 @@ import uuid
 from datetime import datetime
 
 from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Integer, String, func, text
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.dialects.postgresql import UUID as PgUUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -14,10 +15,28 @@ from alertify.db.base import (
     uuid_pk,
     workspace_fk,
 )
-from alertify.db.models.enums import CheckType, MonitorStatus, not_blank, sql_string, values_in
+from alertify.db.models.enums import (
+    CheckType,
+    MonitorStatus,
+    ScheduleType,
+    not_blank,
+    sql_string,
+    values_in,
+)
 
 _DUE_STATUSES = ", ".join(
     f"'{status.value}'" for status in (MonitorStatus.NEW, MonitorStatus.UP)
+)
+
+# One shape: a fixed interval, or a cron expression in an IANA timezone.
+_SCHEDULE_SHAPE = (
+    "(schedule_type = 'interval' AND interval_seconds IS NOT NULL "
+    "AND interval_seconds >= 60 AND interval_seconds <= 2592000 "
+    "AND cron_expression IS NULL AND timezone IS NULL) "
+    "OR (schedule_type = 'cron' AND interval_seconds IS NULL "
+    "AND cron_expression IS NOT NULL "
+    "AND cron_expression = btrim(cron_expression) AND char_length(cron_expression) > 0 "
+    "AND timezone IS NOT NULL AND timezone = btrim(timezone) AND char_length(timezone) > 0)"
 )
 
 
@@ -33,11 +52,12 @@ class Project(Base):
 
 
 class Monitor(Base):
-    """A heartbeat check.
+    """A heartbeat check on a fixed interval or a cron schedule.
 
-    ``next_expected_at`` is the deadline the worker compares with ``now()``.
-    ``ix_monitors_due`` indexes that column for rows still eligible to go down
-    (``new`` and ``up``). Paused and down rows stay out of the index.
+    ``next_expected_at`` is the deadline the worker compares with ``now()``
+    (expected time plus grace). ``ix_monitors_due`` indexes that column for
+    rows still eligible to go down (``new`` and ``up``). Paused and down rows
+    stay out of the index.
     """
 
     __tablename__ = "monitors"
@@ -45,11 +65,13 @@ class Monitor(Base):
         not_blank("name", "name_not_blank"),
         values_in("check_type", CheckType, "check_type"),
         values_in("status", MonitorStatus, "status"),
-        CheckConstraint("interval_seconds > 0", name="interval_seconds_positive"),
+        values_in("schedule_type", ScheduleType, "schedule_type"),
         CheckConstraint(
-            "grace_period_seconds >= 0",
-            name="grace_period_seconds_non_negative",
+            "grace_period_seconds >= 0 AND grace_period_seconds <= 604800",
+            name="grace_period_seconds_bounds",
         ),
+        CheckConstraint(_SCHEDULE_SHAPE, name="schedule_shape"),
+        CheckConstraint("cardinality(tags) <= 10", name="tags_count"),
         CheckConstraint(
             "ping_token = btrim(ping_token) AND char_length(ping_token) >= 32",
             name="ping_token_secret",
@@ -80,8 +102,24 @@ class Monitor(Base):
         nullable=False,
         server_default=sql_string(MonitorStatus.NEW.value),
     )
-    interval_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
+    schedule_type: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        server_default=sql_string(ScheduleType.INTERVAL.value),
+    )
+    interval_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    cron_expression: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    timezone: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+        comment="IANA timezone name. Null for an interval schedule.",
+    )
     grace_period_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
+    tags: Mapped[list[str]] = mapped_column(
+        ARRAY(String(32)),
+        nullable=False,
+        server_default=text("'{}'"),
+    )
     ping_token: Mapped[str] = mapped_column(
         String(128),
         nullable=False,
