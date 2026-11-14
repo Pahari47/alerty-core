@@ -16,3 +16,6 @@ PyJWT==2.15.1
 google-auth==2.62.2
 requests==2.34.2
 email-validator==2.3.0
+
+# schedules, cron next-run
+croniter==7.0.0
