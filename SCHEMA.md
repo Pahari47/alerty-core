@@ -96,6 +96,7 @@ erDiagram
         uuid id PK
         uuid workspace_id FK
         uuid monitor_id FK
+        string kind
         timestamptz received_at
         timestamptz created_at
         timestamptz updated_at

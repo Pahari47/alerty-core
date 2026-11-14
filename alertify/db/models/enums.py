@@ -26,6 +26,12 @@ class MonitorStatus(StrEnum):
     PAUSED = "paused"
 
 
+class PingKind(StrEnum):
+    SUCCESS = "success"
+    START = "start"
+    FAIL = "fail"
+
+
 class ChannelType(StrEnum):
     EMAIL = "email"
     SLACK = "slack"

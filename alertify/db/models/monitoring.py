@@ -18,6 +18,7 @@ from alertify.db.base import (
 from alertify.db.models.enums import (
     CheckType,
     MonitorStatus,
+    PingKind,
     ScheduleType,
     not_blank,
     sql_string,
@@ -140,6 +141,7 @@ class Ping(Base):
 
     __tablename__ = "pings"
     __table_args__ = (
+        values_in("kind", PingKind, "kind"),
         Index("ix_pings_monitor_id_received_at", "monitor_id", "received_at"),
     )
 
@@ -149,6 +151,11 @@ class Ping(Base):
         PgUUID(as_uuid=True),
         ForeignKey("monitors.id", ondelete="CASCADE"),
         nullable=False,
+    )
+    kind: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        server_default=sql_string(PingKind.SUCCESS.value),
     )
     received_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
