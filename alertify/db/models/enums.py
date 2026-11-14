@@ -56,3 +56,11 @@ def not_blank(column: str, name: str) -> CheckConstraint:
         f"{column} = btrim({column}) AND char_length({column}) > 0",
         name=name,
     )
+
+
+def null_or_not_blank(column: str, name: str) -> CheckConstraint:
+    """Null is allowed. A present value must be trimmed and non-empty."""
+    return CheckConstraint(
+        f"{column} IS NULL OR ({column} = btrim({column}) AND char_length({column}) > 0)",
+        name=name,
+    )

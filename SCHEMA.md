@@ -41,6 +41,8 @@ erDiagram
         uuid id PK
         string email UK
         string name
+        string password_hash "nullable"
+        string google_sub UK "nullable"
         timestamptz created_at
         timestamptz updated_at
     }
@@ -144,6 +146,7 @@ erDiagram
 | workspaces | `pk_workspaces` | id | primary key |
 | users | `pk_users` | id | primary key |
 | users | `uq_users_email` | email | unique |
+| users | `uq_users_google_sub` | google_sub | unique |
 | workspace_members | `pk_workspace_members` | id | primary key |
 | workspace_members | `uq_workspace_members_workspace_id_user_id` | workspace_id, user_id | unique |
 | workspace_members | `ix_workspace_members_user_id` | user_id |  |

@@ -14,7 +14,7 @@ from alertify.db.base import (
     uuid_pk,
     workspace_fk,
 )
-from alertify.db.models.enums import MemberRole, not_blank, sql_string, values_in
+from alertify.db.models.enums import MemberRole, not_blank, null_or_not_blank, sql_string, values_in
 
 
 class Workspace(Base):
@@ -28,7 +28,12 @@ class Workspace(Base):
 
 
 class User(Base):
-    """A person. Email is stored trimmed and lowercase."""
+    """A person. Email is stored trimmed and lowercase.
+
+    ``password_hash`` is a pwdlib hash. It is null for a Google-only account.
+    ``google_sub`` is Google's subject identifier once that user has signed in
+    with Google. The raw password is never stored.
+    """
 
     __tablename__ = "users"
     __table_args__ = (
@@ -37,11 +42,24 @@ class User(Base):
             name="email_normalized",
         ),
         not_blank("name", "name_not_blank"),
+        null_or_not_blank("password_hash", "password_hash_not_blank"),
+        null_or_not_blank("google_sub", "google_sub_not_blank"),
     )
 
     id: Mapped[uuid.UUID] = uuid_pk()
     email: Mapped[str] = mapped_column(String(320), nullable=False, unique=True)
     name: Mapped[str] = mapped_column(String(200), nullable=False)
+    password_hash: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+        comment="Password hash from pwdlib. The raw password is never stored.",
+    )
+    google_sub: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+        unique=True,
+        comment="Google subject (sub). Null until the user signs in with Google.",
+    )
     created_at: Mapped[datetime] = created_at_column()
     updated_at: Mapped[datetime] = updated_at_column()
 
