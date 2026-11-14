@@ -1,0 +1,111 @@
+"""HTTP bodies for /v1/monitors."""
+
+import uuid
+from datetime import datetime
+from typing import Annotated, Any, Literal
+
+from pydantic import BaseModel, Field
+
+from alertify.config import settings
+from alertify.db.models.enums import ScheduleType
+from alertify.db.models.monitoring import Monitor
+
+_SECONDS_PER_HOUR = 3600
+_SECONDS_PER_MINUTE = 60
+
+
+class MonitorCreateRequest(BaseModel):
+    name: str
+    grace_period_seconds: int
+    project_id: uuid.UUID | None = None
+    tags: list[str] = Field(default_factory=list)
+    schedule: dict[str, Any]
+
+
+class MonitorUpdateRequest(BaseModel):
+    name: str | None = None
+    grace_period_seconds: int | None = None
+    project_id: uuid.UUID | None = None
+    tags: list[str] | None = None
+    schedule: dict[str, Any] | None = None
+
+
+class IntervalScheduleResponse(BaseModel):
+    type: Literal["interval"]
+    every: int
+    unit: Literal["minutes", "hours"]
+
+
+class CronScheduleResponse(BaseModel):
+    type: Literal["cron"]
+    expression: str
+    timezone: str
+
+
+ScheduleResponse = Annotated[
+    IntervalScheduleResponse | CronScheduleResponse,
+    Field(discriminator="type"),
+]
+
+
+class MonitorResponse(BaseModel):
+    id: uuid.UUID
+    name: str
+    status: str
+    project_id: uuid.UUID | None
+    tags: list[str]
+    grace_period_seconds: int
+    schedule: ScheduleResponse
+    ping_token: str
+    ping_url: str
+    next_expected_at: datetime | None
+    last_ping_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+
+def to_monitor_response(monitor: Monitor) -> MonitorResponse:
+    return MonitorResponse(
+        id=monitor.id,
+        name=monitor.name,
+        status=monitor.status,
+        project_id=monitor.project_id,
+        tags=list(monitor.tags),
+        grace_period_seconds=monitor.grace_period_seconds,
+        schedule=_schedule_response(monitor),
+        ping_token=monitor.ping_token,
+        ping_url=ping_url_for(monitor.ping_token),
+        next_expected_at=monitor.next_expected_at,
+        last_ping_at=monitor.last_ping_at,
+        created_at=monitor.created_at,
+        updated_at=monitor.updated_at,
+    )
+
+
+def ping_url_for(token: str) -> str:
+    """Join the configured base and the token, dropping one trailing slash."""
+    base = settings.ping_base_url
+    if base.endswith("/"):
+        base = base[:-1]
+    return f"{base}/{token}"
+
+
+def _schedule_response(monitor: Monitor) -> IntervalScheduleResponse | CronScheduleResponse:
+    if monitor.schedule_type == ScheduleType.INTERVAL.value and monitor.interval_seconds is not None:
+        seconds = monitor.interval_seconds
+        if seconds % _SECONDS_PER_HOUR == 0:
+            return IntervalScheduleResponse(
+                type="interval",
+                every=seconds // _SECONDS_PER_HOUR,
+                unit="hours",
+            )
+        return IntervalScheduleResponse(
+            type="interval",
+            every=seconds // _SECONDS_PER_MINUTE,
+            unit="minutes",
+        )
+    return CronScheduleResponse(
+        type="cron",
+        expression=monitor.cron_expression or "",
+        timezone=monitor.timezone or "",
+    )

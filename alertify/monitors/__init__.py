@@ -1,5 +1,11 @@
 """Heartbeat monitor rules."""
 
+from alertify.monitors.errors import (
+    InvalidMonitor,
+    MonitorConflict,
+    MonitorNotFound,
+    ProjectNotFound,
+)
 from alertify.monitors.schedule import (
     CronSchedule,
     IntervalSchedule,
@@ -9,13 +15,35 @@ from alertify.monitors.schedule import (
     parse_schedule,
     validate_grace,
 )
+from alertify.monitors.service import (
+    change_monitor_status,
+    create_monitor,
+    delete_monitor,
+    get_monitor,
+    list_monitors,
+    pause_monitor,
+    resume_monitor,
+    update_monitor,
+)
 
 __all__ = [
     "CronSchedule",
     "IntervalSchedule",
+    "InvalidMonitor",
+    "MonitorConflict",
+    "MonitorNotFound",
+    "ProjectNotFound",
     "ScheduleError",
+    "change_monitor_status",
+    "create_monitor",
+    "delete_monitor",
+    "get_monitor",
     "interval_deadline",
+    "list_monitors",
     "next_deadline",
     "parse_schedule",
+    "pause_monitor",
+    "resume_monitor",
+    "update_monitor",
     "validate_grace",
 ]
