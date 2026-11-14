@@ -16,7 +16,10 @@ def _with_driver(url: str, drivername: str) -> str:
 class Settings(BaseSettings):
     app_name: str = "Alertify API"
     environment: str = "development"
-    cors_origins: list[str] = ["http://localhost:3000"]
+    cors_origins: list[str] = [
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ]
     database_url: str = "postgresql+asyncpg://alertify:alertify@localhost:5432/alertify"
     # No default: a missing or short secret must fail at startup.
     auth_secret: str = Field(min_length=32)
