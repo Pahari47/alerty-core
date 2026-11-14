@@ -11,6 +11,18 @@ pip install -r requirements.txt
 cp .env.example .env
 ```
 
+## Database
+
+PostgreSQL. Schema changes go through Alembic. From this directory:
+
+```bash
+docker compose up -d postgres
+source venv/bin/activate
+alembic upgrade head
+```
+
+`alembic downgrade base` reverses every revision.
+
 ## Run
 
 ```bash

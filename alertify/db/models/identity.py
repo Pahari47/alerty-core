@@ -1,0 +1,111 @@
+"""Workspaces, users, membership, and API keys."""
+
+import uuid
+from datetime import datetime
+
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, String, UniqueConstraint
+from sqlalchemy.dialects.postgresql import UUID as PgUUID
+from sqlalchemy.orm import Mapped, mapped_column
+
+from alertify.db.base import (
+    Base,
+    created_at_column,
+    updated_at_column,
+    uuid_pk,
+    workspace_fk,
+)
+from alertify.db.models.enums import MemberRole, not_blank, sql_string, values_in
+
+
+class Workspace(Base):
+    __tablename__ = "workspaces"
+    __table_args__ = (not_blank("name", "name_not_blank"),)
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    created_at: Mapped[datetime] = created_at_column()
+    updated_at: Mapped[datetime] = updated_at_column()
+
+
+class User(Base):
+    """A person. Email is stored trimmed and lowercase."""
+
+    __tablename__ = "users"
+    __table_args__ = (
+        CheckConstraint(
+            "email = lower(btrim(email)) AND char_length(email) > 0",
+            name="email_normalized",
+        ),
+        not_blank("name", "name_not_blank"),
+    )
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    email: Mapped[str] = mapped_column(String(320), nullable=False, unique=True)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    created_at: Mapped[datetime] = created_at_column()
+    updated_at: Mapped[datetime] = updated_at_column()
+
+
+class WorkspaceMember(Base):
+    __tablename__ = "workspace_members"
+    __table_args__ = (
+        UniqueConstraint(
+            "workspace_id",
+            "user_id",
+            name="uq_workspace_members_workspace_id_user_id",
+        ),
+        values_in("role", MemberRole, "role"),
+    )
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    # The unique pair above indexes workspace_id as its leading column.
+    workspace_id: Mapped[uuid.UUID] = workspace_fk(index=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    role: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        server_default=sql_string(MemberRole.MEMBER.value),
+    )
+    created_at: Mapped[datetime] = created_at_column()
+    updated_at: Mapped[datetime] = updated_at_column()
+
+
+class ApiKey(Base):
+    """Workspace API key. Only a SHA-256 hex digest and a display prefix are stored."""
+
+    __tablename__ = "api_keys"
+    __table_args__ = (
+        not_blank("name", "name_not_blank"),
+        not_blank("key_prefix", "key_prefix_not_blank"),
+        CheckConstraint("key_hash ~ '^[0-9a-f]{64}$'", name="key_hash_sha256"),
+    )
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    workspace_id: Mapped[uuid.UUID] = workspace_fk()
+    created_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    key_prefix: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        comment="Non-secret display prefix, for example afy_1a2b3c4d.",
+    )
+    key_hash: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+        unique=True,
+        comment="SHA-256 hex digest of the raw key. The raw key is never stored.",
+    )
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = created_at_column()
+    updated_at: Mapped[datetime] = updated_at_column()

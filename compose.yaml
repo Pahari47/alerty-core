@@ -1,0 +1,19 @@
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: alertify
+      POSTGRES_PASSWORD: alertify
+      POSTGRES_DB: alertify
+    ports:
+      - "5432:5432"
+    volumes:
+      - alertify_pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U alertify -d alertify"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+volumes:
+  alertify_pg:

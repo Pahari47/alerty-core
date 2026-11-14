@@ -1,3 +1,9 @@
 fastapi==0.162.7
 uvicorn[standard]==0.54.0
 pydantic-settings==2.16.3
+
+# Database. App runtime uses asyncpg. Alembic uses psycopg.
+sqlalchemy==2.1.8
+alembic==1.20.1
+asyncpg==0.32.0
+psycopg[binary]==3.3.9

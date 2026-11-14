@@ -1,0 +1,58 @@
+"""String values stored in the database. Postgres enums are intentionally not used."""
+
+from enum import StrEnum
+
+from sqlalchemy import CheckConstraint, TextClause, text
+
+
+class MemberRole(StrEnum):
+    OWNER = "owner"
+    MEMBER = "member"
+
+
+class CheckType(StrEnum):
+    HEARTBEAT = "heartbeat"
+
+
+class MonitorStatus(StrEnum):
+    NEW = "new"
+    UP = "up"
+    DOWN = "down"
+    PAUSED = "paused"
+
+
+class ChannelType(StrEnum):
+    EMAIL = "email"
+    SLACK = "slack"
+    TELEGRAM = "telegram"
+
+
+class EventType(StrEnum):
+    PING_RECEIVED = "ping.received"
+    MONITOR_DOWN = "monitor.down"
+    MONITOR_RECOVERED = "monitor.recovered"
+
+
+class NotificationStatus(StrEnum):
+    PENDING = "pending"
+    SENT = "sent"
+    FAILED = "failed"
+
+
+def sql_string(value: str) -> TextClause:
+    """Quote a trusted constant for use as a server default."""
+    if not value.isascii() or "'" in value or "\\" in value:
+        raise ValueError(f"unsafe SQL string default: {value!r}")
+    return text(f"'{value}'")
+
+
+def values_in(column: str, enum_cls: type[StrEnum], name: str) -> CheckConstraint:
+    allowed = ", ".join(f"'{member.value}'" for member in enum_cls)
+    return CheckConstraint(f"{column} IN ({allowed})", name=name)
+
+
+def not_blank(column: str, name: str) -> CheckConstraint:
+    return CheckConstraint(
+        f"{column} = btrim({column}) AND char_length({column}) > 0",
+        name=name,
+    )

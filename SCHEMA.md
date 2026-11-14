@@ -1,0 +1,177 @@
+# Database schema
+
+Generated from `alertify.db.models`. Regenerate after every schema change:
+
+```bash
+cd backend-alertify && ./venv/bin/python -m alertify.db.schema_diagram
+```
+
+An arrow is a foreign key. The label is the column on the child table.
+A nullable foreign key is drawn with an open end on the parent.
+
+## Tables
+
+```mermaid
+erDiagram
+    workspaces ||--o{ workspace_members : workspace_id
+    users ||--o{ workspace_members : user_id
+    workspaces ||--o{ api_keys : workspace_id
+    users |o--o{ api_keys : created_by_user_id
+    workspaces ||--o{ projects : workspace_id
+    workspaces ||--o{ monitors : workspace_id
+    projects |o--o{ monitors : project_id
+    workspaces ||--o{ pings : workspace_id
+    monitors ||--o{ pings : monitor_id
+    workspaces ||--o{ incidents : workspace_id
+    monitors ||--o{ incidents : monitor_id
+    workspaces ||--o{ channels : workspace_id
+    workspaces ||--o{ events : workspace_id
+    monitors ||--o{ events : monitor_id
+    workspaces ||--o{ notifications : workspace_id
+    events ||--o{ notifications : event_id
+    channels ||--o{ notifications : channel_id
+
+    workspaces {
+        uuid id PK
+        string name
+        timestamptz created_at
+        timestamptz updated_at
+    }
+    users {
+        uuid id PK
+        string email UK
+        string name
+        timestamptz created_at
+        timestamptz updated_at
+    }
+    workspace_members {
+        uuid id PK
+        uuid workspace_id FK
+        uuid user_id FK
+        string role
+        timestamptz created_at
+        timestamptz updated_at
+    }
+    api_keys {
+        uuid id PK
+        uuid workspace_id FK
+        uuid created_by_user_id FK "nullable"
+        string name
+        string key_prefix
+        string key_hash UK
+        timestamptz last_used_at "nullable"
+        timestamptz revoked_at "nullable"
+        timestamptz created_at
+        timestamptz updated_at
+    }
+    projects {
+        uuid id PK
+        uuid workspace_id FK
+        string name
+        timestamptz created_at
+        timestamptz updated_at
+    }
+    monitors {
+        uuid id PK
+        uuid workspace_id FK
+        uuid project_id FK "nullable"
+        string name
+        string check_type
+        string status
+        int interval_seconds
+        int grace_period_seconds
+        string ping_token UK
+        timestamptz next_expected_at "nullable"
+        timestamptz last_ping_at "nullable"
+        timestamptz created_at
+        timestamptz updated_at
+    }
+    pings {
+        uuid id PK
+        uuid workspace_id FK
+        uuid monitor_id FK
+        timestamptz received_at
+        timestamptz created_at
+        timestamptz updated_at
+    }
+    incidents {
+        uuid id PK
+        uuid workspace_id FK
+        uuid monitor_id FK
+        timestamptz started_at
+        timestamptz resolved_at "nullable"
+        timestamptz created_at
+        timestamptz updated_at
+    }
+    channels {
+        uuid id PK
+        uuid workspace_id FK
+        string name
+        string type
+        jsonb config
+        bool enabled
+        timestamptz created_at
+        timestamptz updated_at
+    }
+    events {
+        uuid id PK
+        uuid workspace_id FK
+        uuid monitor_id FK
+        string type
+        jsonb payload
+        timestamptz processed_at "nullable"
+        timestamptz created_at
+        timestamptz updated_at
+    }
+    notifications {
+        uuid id PK
+        uuid workspace_id FK
+        uuid event_id FK
+        uuid channel_id FK
+        string status
+        int attempt_count
+        text last_error "nullable"
+        timestamptz sent_at "nullable"
+        timestamptz created_at
+        timestamptz updated_at
+    }
+```
+
+## Indexes
+
+| Table | Name | Columns | Notes |
+|---|---|---|---|
+| workspaces | `pk_workspaces` | id | primary key |
+| users | `pk_users` | id | primary key |
+| users | `uq_users_email` | email | unique |
+| workspace_members | `pk_workspace_members` | id | primary key |
+| workspace_members | `uq_workspace_members_workspace_id_user_id` | workspace_id, user_id | unique |
+| workspace_members | `ix_workspace_members_user_id` | user_id |  |
+| api_keys | `pk_api_keys` | id | primary key |
+| api_keys | `uq_api_keys_key_hash` | key_hash | unique |
+| api_keys | `ix_api_keys_created_by_user_id` | created_by_user_id |  |
+| api_keys | `ix_api_keys_workspace_id` | workspace_id |  |
+| projects | `pk_projects` | id | primary key |
+| projects | `ix_projects_workspace_id` | workspace_id |  |
+| monitors | `pk_monitors` | id | primary key |
+| monitors | `uq_monitors_ping_token` | ping_token | unique |
+| monitors | `ix_monitors_due` | next_expected_at | partial: status IN ('new', 'up') |
+| monitors | `ix_monitors_project_id` | project_id |  |
+| monitors | `ix_monitors_workspace_id` | workspace_id |  |
+| pings | `pk_pings` | id | primary key |
+| pings | `ix_pings_monitor_id_received_at` | monitor_id, received_at |  |
+| pings | `ix_pings_workspace_id` | workspace_id |  |
+| incidents | `pk_incidents` | id | primary key |
+| incidents | `ix_incidents_monitor_id` | monitor_id |  |
+| incidents | `ix_incidents_workspace_id` | workspace_id |  |
+| incidents | `uq_incidents_one_open` | monitor_id | unique, partial: resolved_at IS NULL |
+| channels | `pk_channels` | id | primary key |
+| channels | `ix_channels_workspace_id` | workspace_id |  |
+| events | `pk_events` | id | primary key |
+| events | `ix_events_monitor_id` | monitor_id |  |
+| events | `ix_events_unprocessed` | created_at | partial: processed_at IS NULL |
+| events | `ix_events_workspace_id` | workspace_id |  |
+| notifications | `pk_notifications` | id | primary key |
+| notifications | `uq_notifications_event_id_channel_id` | event_id, channel_id | unique |
+| notifications | `ix_notifications_channel_id` | channel_id |  |
+| notifications | `ix_notifications_workspace_id` | workspace_id |  |

@@ -1,0 +1,44 @@
+"""One settings object for every service."""
+
+from pathlib import Path
+
+from pydantic import field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import make_url
+
+_BACKEND_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _with_driver(url: str, drivername: str) -> str:
+    return make_url(url).set(drivername=drivername).render_as_string(hide_password=False)
+
+
+class Settings(BaseSettings):
+    app_name: str = "Alertify API"
+    environment: str = "development"
+    cors_origins: list[str] = ["http://localhost:3000"]
+    database_url: str = "postgresql+asyncpg://alertify:alertify@localhost:5432/alertify"
+
+    model_config = SettingsConfigDict(
+        env_file=_BACKEND_ROOT / ".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    @field_validator("database_url")
+    @classmethod
+    def database_url_is_postgres(cls, value: str) -> str:
+        if not make_url(value).drivername.startswith("postgresql"):
+            raise ValueError("database_url must be a PostgreSQL URL")
+        return value
+
+    @property
+    def async_database_url(self) -> str:
+        return _with_driver(self.database_url, "postgresql+asyncpg")
+
+    @property
+    def alembic_database_url(self) -> str:
+        return _with_driver(self.database_url, "postgresql+psycopg")
+
+
+settings = Settings()
