@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from alertify.db.models.enums import MonitorStatus
 from alertify.db.models.monitoring import Monitor
-from alertify.monitors import mark_monitor_down
+from alertify.monitors.status import mark_missed
 
 _DUE = (MonitorStatus.NEW.value, MonitorStatus.UP.value)
 
@@ -39,7 +39,7 @@ async def mark_one_overdue(session: AsyncSession, now: datetime) -> Monitor | No
     deadline = monitor.next_expected_at
     if monitor.status not in _DUE or deadline is None or deadline > moment:
         return None
-    await mark_monitor_down(session, monitor, moment)
+    await mark_missed(session, monitor, moment)
     return monitor
 
 

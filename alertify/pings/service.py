@@ -3,27 +3,15 @@
 Flushes and does not commit. The caller owns the transaction.
 """
 
-from datetime import datetime, timedelta
+from datetime import datetime
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from alertify.db.models.enums import EventType, MonitorStatus, PingKind, ScheduleType
-from alertify.db.models.monitoring import Incident, Monitor, Ping
-from alertify.monitors import (
-    CronSchedule,
-    change_monitor_status,
-    interval_deadline,
-    mark_monitor_down,
-    next_deadline,
-)
+from alertify.db.models.enums import PingKind
+from alertify.db.models.monitoring import Monitor, Ping
+from alertify.monitors.status import mark_failed, mark_started, mark_succeeded
 from alertify.pings.errors import PingNotFound
-
-_ACTIVE = (
-    MonitorStatus.NEW.value,
-    MonitorStatus.UP.value,
-    MonitorStatus.DOWN.value,
-)
 
 
 async def record_ping(
@@ -47,14 +35,12 @@ async def record_ping(
             received_at=moment,
         )
     )
-    if monitor.status == MonitorStatus.PAUSED.value:
-        await _apply_paused(session, monitor, ping_kind, moment)
-    elif ping_kind == PingKind.SUCCESS:
-        await _apply_success(session, monitor, moment)
+    if ping_kind == PingKind.SUCCESS:
+        await mark_succeeded(session, monitor, moment)
     elif ping_kind == PingKind.START:
-        await _apply_start(session, monitor, moment)
+        await mark_started(session, monitor, moment)
     else:
-        await _apply_fail(session, monitor, moment)
+        await mark_failed(session, monitor, moment)
     return monitor
 
 
@@ -77,100 +63,3 @@ async def _lock_by_token(session: AsyncSession, token: str) -> Monitor:
     if monitor is None:
         raise PingNotFound
     return monitor
-
-
-async def _apply_paused(
-    session: AsyncSession,
-    monitor: Monitor,
-    kind: PingKind,
-    now: datetime,
-) -> None:
-    if kind == PingKind.SUCCESS:
-        monitor.last_ping_at = now
-    await session.flush()
-
-
-async def _apply_success(session: AsyncSession, monitor: Monitor, now: datetime) -> None:
-    monitor.last_ping_at = now
-    monitor.next_expected_at = _deadline_after_success(monitor, now)
-    status = monitor.status
-    if status == MonitorStatus.UP.value:
-        await session.flush()
-        return
-    if status == MonitorStatus.DOWN.value:
-        await _resolve_open_incident(session, monitor, now)
-        await change_monitor_status(
-            session,
-            monitor,
-            MonitorStatus.UP.value,
-            event_type=EventType.MONITOR_RECOVERED.value,
-            now=now,
-            payload={"from_status": MonitorStatus.DOWN.value},
-            processed=False,
-        )
-        return
-    if status != MonitorStatus.NEW.value:
-        raise ValueError(f"Unexpected monitor status: {status}")
-    await change_monitor_status(
-        session,
-        monitor,
-        MonitorStatus.UP.value,
-        event_type=EventType.PING_RECEIVED.value,
-        now=now,
-        payload={},
-        processed=True,
-    )
-
-
-async def _apply_start(session: AsyncSession, monitor: Monitor, now: datetime) -> None:
-    if monitor.status not in _ACTIVE:
-        raise ValueError(f"Unexpected monitor status: {monitor.status}")
-    # Grace is a real duration on the UTC timeline for interval and cron.
-    monitor.next_expected_at = now + timedelta(seconds=monitor.grace_period_seconds)
-    await session.flush()
-
-
-async def _apply_fail(session: AsyncSession, monitor: Monitor, now: datetime) -> None:
-    if monitor.status == MonitorStatus.DOWN.value:
-        await session.flush()
-        return
-    if monitor.status not in (MonitorStatus.NEW.value, MonitorStatus.UP.value):
-        raise ValueError(f"Unexpected monitor status: {monitor.status}")
-    await mark_monitor_down(session, monitor, now)
-
-
-def _deadline_after_success(monitor: Monitor, now: datetime) -> datetime:
-    grace = monitor.grace_period_seconds
-    if monitor.schedule_type == ScheduleType.CRON.value:
-        expression = monitor.cron_expression
-        zone = monitor.timezone
-        if expression is None or zone is None:
-            raise ValueError("Cron schedule requires expression and timezone.")
-        deadline = next_deadline(
-            CronSchedule(expression=expression, timezone=zone),
-            now,
-            grace,
-        )
-        if deadline is None:
-            raise ValueError("Cron schedule did not produce a deadline.")
-        return deadline
-    seconds = monitor.interval_seconds
-    if seconds is None:
-        raise ValueError("Interval must be a whole number of seconds.")
-    return interval_deadline(seconds, now, grace)
-
-
-async def _resolve_open_incident(
-    session: AsyncSession,
-    monitor: Monitor,
-    now: datetime,
-) -> None:
-    incident = await session.scalar(
-        select(Incident).where(
-            Incident.monitor_id == monitor.id,
-            Incident.workspace_id == monitor.workspace_id,
-            Incident.resolved_at.is_(None),
-        )
-    )
-    if incident is not None:
-        incident.resolved_at = now

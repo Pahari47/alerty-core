@@ -16,16 +16,15 @@ from alertify.monitors.schedule import (
     validate_grace,
 )
 from alertify.monitors.service import (
-    change_monitor_status,
     create_monitor,
     delete_monitor,
     get_monitor,
     list_monitors,
-    mark_monitor_down,
     pause_monitor,
     resume_monitor,
     update_monitor,
 )
+from alertify.monitors.status import change_monitor_status, mark_monitor_down
 
 __all__ = [
     "CronSchedule",

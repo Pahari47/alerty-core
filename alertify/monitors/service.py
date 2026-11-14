@@ -1,23 +1,21 @@
-"""Create, update, pause, resume, and mark down heartbeat monitors.
+"""Create, update, pause, and resume heartbeat monitors.
 
-Status changes after create go through ``change_monitor_status``. This module
-flushes and does not commit.
+Status changes live in ``alertify.monitors.status``. This module flushes and
+does not commit.
 """
 
 import re
 import secrets
 import uuid
 from datetime import datetime
-from typing import Any
 
 from sqlalchemy import any_, literal, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from alertify.db.models.delivery import Event
-from alertify.db.models.enums import CheckType, EventType, MonitorStatus, ScheduleType
-from alertify.db.models.monitoring import Incident, Monitor, Project
-from alertify.monitors.errors import InvalidMonitor, MonitorConflict, MonitorNotFound, ProjectNotFound
+from alertify.db.models.enums import CheckType, MonitorStatus, ScheduleType
+from alertify.db.models.monitoring import Monitor, Project
+from alertify.monitors.errors import InvalidMonitor, MonitorNotFound, ProjectNotFound
 from alertify.monitors.schedule import (
     CronSchedule,
     IntervalSchedule,
@@ -26,6 +24,7 @@ from alertify.monitors.schedule import (
     parse_schedule,
     validate_grace,
 )
+from alertify.monitors.status import begin, mark_paused, mark_resumed
 
 _NAME_MAX = 200
 _TAG_MAX = 32
@@ -33,8 +32,6 @@ _TAG_LIMIT = 10
 _TAG_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _PING_TOKEN_ATTEMPTS = 4  # first insert, then up to 3 new tokens
 _PING_TOKEN_CONSTRAINT = "uq_monitors_ping_token"
-_OPEN_INCIDENT = "uq_incidents_one_open"
-_MARK_DOWN = (MonitorStatus.NEW.value, MonitorStatus.UP.value)
 
 
 class _UnsetType:
@@ -42,59 +39,6 @@ class _UnsetType:
 
 
 _UNSET = _UnsetType()
-
-
-async def change_monitor_status(
-    session: AsyncSession,
-    monitor: Monitor,
-    new_status: str,
-    *,
-    event_type: str,
-    now: datetime,
-    payload: dict[str, Any],
-    processed: bool,
-) -> Monitor:
-    """Assign status and write the event, then flush."""
-    monitor.status = new_status
-    session.add(
-        Event(
-            workspace_id=monitor.workspace_id,
-            monitor_id=monitor.id,
-            type=event_type,
-            payload=payload,
-            processed_at=now if processed else None,
-        )
-    )
-    await session.flush()
-    return monitor
-
-
-async def mark_monitor_down(
-    session: AsyncSession,
-    monitor: Monitor,
-    now: datetime,
-) -> None:
-    """Mark a new or up monitor down, clear its deadline, and open one incident.
-
-    Down, paused, and any other status return with the deadline, events, and
-    incidents left as they are. Flushes and does not commit.
-    """
-    moment = _require_aware(now)
-    if monitor.status not in _MARK_DOWN:
-        return
-    previous = monitor.status
-    monitor.next_expected_at = None
-    await session.flush()
-    await _open_incident(session, monitor, moment)
-    await change_monitor_status(
-        session,
-        monitor,
-        MonitorStatus.DOWN.value,
-        event_type=EventType.MONITOR_DOWN.value,
-        now=moment,
-        payload={"from_status": previous},
-        processed=False,
-    )
 
 
 async def create_monitor(
@@ -121,11 +65,11 @@ async def create_monitor(
         project_id=project_id,
         name=cleaned_name,
         check_type=CheckType.HEARTBEAT.value,
-        status=MonitorStatus.NEW.value,
         grace_period_seconds=grace,
         tags=cleaned_tags,
         ping_token=secrets.token_urlsafe(32),
     )
+    begin(monitor)
     _apply_schedule(monitor, parsed)
     if isinstance(parsed, CronSchedule):
         monitor.next_expected_at = next_deadline(parsed, now, grace)
@@ -241,19 +185,7 @@ async def pause_monitor(
 ) -> Monitor:
     """Pause a monitor that is not already paused and record a processed event."""
     monitor = await get_monitor(session, workspace_id, monitor_id)
-    if monitor.status == MonitorStatus.PAUSED.value:
-        raise MonitorConflict("Monitor is already paused")
-    previous = monitor.status
-    monitor.next_expected_at = None
-    await change_monitor_status(
-        session,
-        monitor,
-        MonitorStatus.PAUSED.value,
-        event_type=EventType.MONITOR_PAUSED.value,
-        now=now,
-        payload={"from_status": previous},
-        processed=True,
-    )
+    await mark_paused(session, monitor, now)
     await session.refresh(monitor)
     return monitor
 
@@ -272,34 +204,9 @@ async def resume_monitor(
     ``now``.
     """
     monitor = await get_monitor(session, workspace_id, monitor_id)
-    if monitor.status != MonitorStatus.PAUSED.value:
-        raise MonitorConflict("Monitor is not paused")
-
-    if await _has_open_incident(session, workspace_id, monitor.id):
-        target = MonitorStatus.DOWN.value
-    elif monitor.last_ping_at is None:
-        target = MonitorStatus.NEW.value
-    else:
-        target = MonitorStatus.UP.value
-
-    monitor.next_expected_at = _deadline_on_resume(monitor, now, target)
-    await change_monitor_status(
-        session,
-        monitor,
-        target,
-        event_type=EventType.MONITOR_RESUMED.value,
-        now=now,
-        payload={"to_status": target},
-        processed=True,
-    )
+    await mark_resumed(session, monitor, now)
     await session.refresh(monitor)
     return monitor
-
-
-def _require_aware(now: datetime) -> datetime:
-    if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
-        raise ValueError("now must be timezone-aware")
-    return now
 
 
 def _require_name(name: object) -> str:
@@ -362,17 +269,6 @@ def _deadline_after_schedule_change(monitor: Monitor, now: datetime) -> datetime
     return interval_deadline(_interval_seconds(monitor), monitor.last_ping_at, grace)
 
 
-def _deadline_on_resume(monitor: Monitor, now: datetime, target: str) -> datetime | None:
-    if target == MonitorStatus.DOWN.value:
-        return None
-    grace = monitor.grace_period_seconds
-    if monitor.schedule_type == ScheduleType.CRON.value:
-        return next_deadline(_cron_schedule(monitor), now, grace)
-    if target == MonitorStatus.NEW.value:
-        return None
-    return interval_deadline(_interval_seconds(monitor), now, grace)
-
-
 def _cron_schedule(monitor: Monitor) -> CronSchedule:
     if monitor.cron_expression is None or monitor.timezone is None:
         raise InvalidMonitor("Cron schedule requires expression and timezone.")
@@ -398,48 +294,6 @@ async def _require_project(
     )
     if found is None:
         raise ProjectNotFound
-
-
-async def _open_incident(session: AsyncSession, monitor: Monitor, now: datetime) -> None:
-    existing = await session.scalar(
-        select(Incident.id).where(
-            Incident.monitor_id == monitor.id,
-            Incident.workspace_id == monitor.workspace_id,
-            Incident.resolved_at.is_(None),
-        )
-    )
-    if existing is not None:
-        return
-    incident = Incident(
-        workspace_id=monitor.workspace_id,
-        monitor_id=monitor.id,
-        started_at=now,
-    )
-    try:
-        async with session.begin_nested():
-            session.add(incident)
-            await session.flush()
-    except IntegrityError as exc:
-        if incident in session:
-            session.expunge(incident)
-        # A concurrent insert already holds the one open incident. Keep it.
-        if _constraint_name(exc) != _OPEN_INCIDENT:
-            raise
-
-
-async def _has_open_incident(
-    session: AsyncSession,
-    workspace_id: uuid.UUID,
-    monitor_id: uuid.UUID,
-) -> bool:
-    found = await session.scalar(
-        select(Incident.id).where(
-            Incident.workspace_id == workspace_id,
-            Incident.monitor_id == monitor_id,
-            Incident.resolved_at.is_(None),
-        )
-    )
-    return found is not None
 
 
 async def _insert_with_unique_token(session: AsyncSession, monitor: Monitor) -> None:
@@ -475,7 +329,6 @@ def _constraint_name(exc: IntegrityError) -> str | None:
             return str(name)
         orig = getattr(orig, "orig", None) or getattr(orig, "__cause__", None)
     text = str(exc.orig) if exc.orig is not None else str(exc)
-    for name in (_PING_TOKEN_CONSTRAINT, _OPEN_INCIDENT):
-        if name in text:
-            return name
+    if _PING_TOKEN_CONSTRAINT in text:
+        return _PING_TOKEN_CONSTRAINT
     return None
