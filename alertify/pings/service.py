@@ -6,7 +6,6 @@ Flushes and does not commit. The caller owns the transaction.
 from datetime import datetime, timedelta
 
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from alertify.db.models.enums import EventType, MonitorStatus, PingKind, ScheduleType
@@ -15,11 +14,11 @@ from alertify.monitors import (
     CronSchedule,
     change_monitor_status,
     interval_deadline,
+    mark_monitor_down,
     next_deadline,
 )
 from alertify.pings.errors import PingNotFound
 
-_OPEN_INCIDENT = "uq_incidents_one_open"
 _ACTIVE = (
     MonitorStatus.NEW.value,
     MonitorStatus.UP.value,
@@ -137,19 +136,7 @@ async def _apply_fail(session: AsyncSession, monitor: Monitor, now: datetime) ->
         return
     if monitor.status not in (MonitorStatus.NEW.value, MonitorStatus.UP.value):
         raise ValueError(f"Unexpected monitor status: {monitor.status}")
-    previous = monitor.status
-    monitor.next_expected_at = None
-    await session.flush()
-    await _open_incident(session, monitor, now)
-    await change_monitor_status(
-        session,
-        monitor,
-        MonitorStatus.DOWN.value,
-        event_type=EventType.MONITOR_DOWN.value,
-        now=now,
-        payload={"from_status": previous},
-        processed=False,
-    )
+    await mark_monitor_down(session, monitor, now)
 
 
 def _deadline_after_success(monitor: Monitor, now: datetime) -> datetime:
@@ -187,45 +174,3 @@ async def _resolve_open_incident(
     )
     if incident is not None:
         incident.resolved_at = now
-
-
-async def _open_incident(session: AsyncSession, monitor: Monitor, now: datetime) -> None:
-    existing = await session.scalar(
-        select(Incident.id).where(
-            Incident.monitor_id == monitor.id,
-            Incident.workspace_id == monitor.workspace_id,
-            Incident.resolved_at.is_(None),
-        )
-    )
-    if existing is not None:
-        return
-    incident = Incident(
-        workspace_id=monitor.workspace_id,
-        monitor_id=monitor.id,
-        started_at=now,
-    )
-    try:
-        async with session.begin_nested():
-            session.add(incident)
-            await session.flush()
-    except IntegrityError as exc:
-        if incident in session:
-            session.expunge(incident)
-        # A concurrent insert already holds the one open incident. Keep it.
-        if _constraint_name(exc) != _OPEN_INCIDENT:
-            raise
-
-
-def _constraint_name(exc: IntegrityError) -> str | None:
-    orig = getattr(exc, "orig", None)
-    seen: set[int] = set()
-    while orig is not None and id(orig) not in seen:
-        seen.add(id(orig))
-        name = getattr(orig, "constraint_name", None)
-        if name:
-            return str(name)
-        orig = getattr(orig, "orig", None) or getattr(orig, "__cause__", None)
-    text = str(exc.orig) if exc.orig is not None else str(exc)
-    if _OPEN_INCIDENT in text:
-        return _OPEN_INCIDENT
-    return None

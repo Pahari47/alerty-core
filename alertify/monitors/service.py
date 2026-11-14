@@ -1,4 +1,4 @@
-"""Create, update, pause, and resume heartbeat monitors.
+"""Create, update, pause, resume, and mark down heartbeat monitors.
 
 Status changes after create go through ``change_monitor_status``. This module
 flushes and does not commit.
@@ -33,6 +33,8 @@ _TAG_LIMIT = 10
 _TAG_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _PING_TOKEN_ATTEMPTS = 4  # first insert, then up to 3 new tokens
 _PING_TOKEN_CONSTRAINT = "uq_monitors_ping_token"
+_OPEN_INCIDENT = "uq_incidents_one_open"
+_MARK_DOWN = (MonitorStatus.NEW.value, MonitorStatus.UP.value)
 
 
 class _UnsetType:
@@ -65,6 +67,34 @@ async def change_monitor_status(
     )
     await session.flush()
     return monitor
+
+
+async def mark_monitor_down(
+    session: AsyncSession,
+    monitor: Monitor,
+    now: datetime,
+) -> None:
+    """Mark a new or up monitor down, clear its deadline, and open one incident.
+
+    Down, paused, and any other status return with the deadline, events, and
+    incidents left as they are. Flushes and does not commit.
+    """
+    moment = _require_aware(now)
+    if monitor.status not in _MARK_DOWN:
+        return
+    previous = monitor.status
+    monitor.next_expected_at = None
+    await session.flush()
+    await _open_incident(session, monitor, moment)
+    await change_monitor_status(
+        session,
+        monitor,
+        MonitorStatus.DOWN.value,
+        event_type=EventType.MONITOR_DOWN.value,
+        now=moment,
+        payload={"from_status": previous},
+        processed=False,
+    )
 
 
 async def create_monitor(
@@ -266,6 +296,12 @@ async def resume_monitor(
     return monitor
 
 
+def _require_aware(now: datetime) -> datetime:
+    if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("now must be timezone-aware")
+    return now
+
+
 def _require_name(name: object) -> str:
     if not isinstance(name, str):
         raise InvalidMonitor("Name must be a string.")
@@ -364,6 +400,33 @@ async def _require_project(
         raise ProjectNotFound
 
 
+async def _open_incident(session: AsyncSession, monitor: Monitor, now: datetime) -> None:
+    existing = await session.scalar(
+        select(Incident.id).where(
+            Incident.monitor_id == monitor.id,
+            Incident.workspace_id == monitor.workspace_id,
+            Incident.resolved_at.is_(None),
+        )
+    )
+    if existing is not None:
+        return
+    incident = Incident(
+        workspace_id=monitor.workspace_id,
+        monitor_id=monitor.id,
+        started_at=now,
+    )
+    try:
+        async with session.begin_nested():
+            session.add(incident)
+            await session.flush()
+    except IntegrityError as exc:
+        if incident in session:
+            session.expunge(incident)
+        # A concurrent insert already holds the one open incident. Keep it.
+        if _constraint_name(exc) != _OPEN_INCIDENT:
+            raise
+
+
 async def _has_open_incident(
     session: AsyncSession,
     workspace_id: uuid.UUID,
@@ -412,6 +475,7 @@ def _constraint_name(exc: IntegrityError) -> str | None:
             return str(name)
         orig = getattr(orig, "orig", None) or getattr(orig, "__cause__", None)
     text = str(exc.orig) if exc.orig is not None else str(exc)
-    if _PING_TOKEN_CONSTRAINT in text:
-        return _PING_TOKEN_CONSTRAINT
+    for name in (_PING_TOKEN_CONSTRAINT, _OPEN_INCIDENT):
+        if name in text:
+            return name
     return None
