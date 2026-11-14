@@ -31,6 +31,7 @@ class Settings(BaseSettings):
     ping_base_url: str = "http://localhost:8001/ping"
     ping_rate_limit_per_minute: int = Field(default=60, gt=0)
     ping_rate_limit_burst: int = Field(default=10, gt=0)
+    worker_poll_seconds: int = Field(default=60, gt=0)
 
     model_config = SettingsConfigDict(
         env_file=_BACKEND_ROOT / ".env",
