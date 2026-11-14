@@ -25,11 +25,13 @@ alembic upgrade head
 
 ## Run
 
+Set `AUTH_SECRET` in `.env` (at least 32 characters) before starting.
+
 ```bash
 source venv/bin/activate
-uvicorn app.main:app --reload
+uvicorn services.api.main:app --reload
 ```
 
 - API: http://127.0.0.1:8000
 - Docs: http://127.0.0.1:8000/docs
-- Health: http://127.0.0.1:8000/api/health
+- Health: http://127.0.0.1:8000/health
