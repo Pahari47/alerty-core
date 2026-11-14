@@ -28,7 +28,9 @@ class Settings(BaseSettings):
     google_client_id: str = ""
     # Unused. ID-token verification does not need a client secret.
     google_client_secret: str = ""
-    ping_base_url: str = "http://localhost:8000/ping"
+    ping_base_url: str = "http://localhost:8001/ping"
+    ping_rate_limit_per_minute: int = Field(default=60, gt=0)
+    ping_rate_limit_burst: int = Field(default=10, gt=0)
 
     model_config = SettingsConfigDict(
         env_file=_BACKEND_ROOT / ".env",
