@@ -4,6 +4,15 @@ pydantic-settings==2.16.3
 
 # Database. App runtime uses asyncpg. Alembic uses psycopg.
 sqlalchemy==2.1.8
+greenlet==3.5.6
 alembic==1.20.1
 asyncpg==0.32.0
 psycopg[binary]==3.3.9
+
+# Auth. Passwords use pwdlib with Argon2id. Sessions are HS256 JWTs.
+pwdlib[argon2]==0.4.0
+argon2-cffi==25.1.0
+PyJWT==2.15.1
+google-auth==2.62.2
+requests==2.34.2
+email-validator==2.3.0

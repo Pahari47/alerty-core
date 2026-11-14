@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
 
@@ -18,6 +18,13 @@ class Settings(BaseSettings):
     environment: str = "development"
     cors_origins: list[str] = ["http://localhost:3000"]
     database_url: str = "postgresql+asyncpg://alertify:alertify@localhost:5432/alertify"
+    # No default: a missing or short secret must fail at startup.
+    auth_secret: str = Field(min_length=32)
+    auth_cookie_name: str = "alertify_session"
+    auth_token_ttl_seconds: int = Field(default=14 * 24 * 60 * 60, gt=0)
+    google_client_id: str = ""
+    # Unused. ID-token verification does not need a client secret.
+    google_client_secret: str = ""
 
     model_config = SettingsConfigDict(
         env_file=_BACKEND_ROOT / ".env",

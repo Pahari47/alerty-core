@@ -1,0 +1,45 @@
+"""Workspace rules."""
+
+import uuid
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from alertify.db.models.enums import MemberRole
+from alertify.db.models.identity import User, Workspace, WorkspaceMember
+
+_WORKSPACE_SUFFIX = "'s workspace"
+_WORKSPACE_NAME_MAX = 200
+
+
+def workspace_name_for(owner_name: str) -> str:
+    """Return "{trimmed name}'s workspace", at most 200 characters."""
+    trimmed = owner_name.strip()
+    if not trimmed:
+        raise ValueError("name must not be blank")
+    combined = f"{trimmed}{_WORKSPACE_SUFFIX}"
+    if len(combined) <= _WORKSPACE_NAME_MAX:
+        return combined
+    room = _WORKSPACE_NAME_MAX - len(_WORKSPACE_SUFFIX)
+    prefix = trimmed[:room].rstrip()
+    if not prefix:
+        raise ValueError("name must not be blank")
+    return f"{prefix}{_WORKSPACE_SUFFIX}"
+
+
+async def create_owner_workspace(
+    session: AsyncSession,
+    user: User,
+) -> tuple[Workspace, WorkspaceMember]:
+    """Create a workspace and an owner membership for ``user`` in one flush."""
+    workspace_id = uuid.uuid4()
+    workspace = Workspace(id=workspace_id, name=workspace_name_for(user.name))
+    membership = WorkspaceMember(
+        id=uuid.uuid4(),
+        workspace_id=workspace_id,
+        user_id=user.id,
+        role=MemberRole.OWNER.value,
+    )
+    session.add(workspace)
+    session.add(membership)
+    await session.flush()
+    return workspace, membership

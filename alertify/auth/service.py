@@ -1,0 +1,203 @@
+"""Signup, login, and Google sign-in."""
+
+import uuid
+from dataclasses import dataclass
+
+from sqlalchemy import case, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from alertify.auth.errors import (
+    EmailAlreadyExists,
+    GoogleAccountConflict,
+    GoogleEmailNotVerified,
+    GoogleSignInFailed,
+    InvalidCredentials,
+)
+from alertify.auth.google import GoogleClaims
+from alertify.auth.passwords import hash_password, password_matches
+from alertify.db.models.enums import MemberRole
+from alertify.db.models.identity import User, Workspace, WorkspaceMember
+from alertify.workspaces import create_owner_workspace
+
+_MIN_PASSWORD_LENGTH = 8
+_MAX_PASSWORD_LENGTH = 128
+_MAX_NAME_LENGTH = 200
+
+
+@dataclass(frozen=True)
+class AuthContext:
+    user: User
+    workspace: Workspace
+    role: str
+
+
+def normalize_email(email: str) -> str:
+    return email.strip().lower()
+
+
+async def signup(
+    session: AsyncSession,
+    name: str,
+    email: str,
+    password: str,
+) -> AuthContext:
+    """Create a user, hash the password, and create their owner workspace."""
+    cleaned_name = _require_name(name)
+    cleaned_email = normalize_email(email)
+    _require_password(password)
+    if await _user_by_email(session, cleaned_email) is not None:
+        raise EmailAlreadyExists
+
+    user = User(
+        email=cleaned_email,
+        name=cleaned_name,
+        password_hash=hash_password(password),
+    )
+    session.add(user)
+    try:
+        await session.flush()
+    except IntegrityError as exc:
+        if _constraint_name(exc) == "uq_users_email":
+            raise EmailAlreadyExists from exc
+        raise
+
+    workspace, membership = await create_owner_workspace(session, user)
+    return AuthContext(user=user, workspace=workspace, role=membership.role)
+
+
+async def login(session: AsyncSession, email: str, password: str) -> AuthContext:
+    """Return the user's context, or fail without saying which check missed."""
+    user = await _user_by_email(session, normalize_email(email))
+    stored_hash = user.password_hash if user is not None else None
+    # Always run the check. A missing user and a null hash both fail it.
+    matches = password_matches(password, stored_hash)
+    if user is None or not matches:
+        raise InvalidCredentials
+    return await _existing_context(session, user)
+
+
+async def sign_in_with_google(session: AsyncSession, claims: GoogleClaims) -> AuthContext:
+    """Sign in from verified Google claims, linking or creating the user."""
+    sub = (claims.sub or "").strip()
+    raw_email = (claims.email or "").strip()
+    if not sub or not raw_email:
+        raise GoogleSignInFailed
+    if claims.email_verified is not True:
+        raise GoogleEmailNotVerified
+
+    email = raw_email.lower()
+    by_sub = await session.scalar(select(User).where(User.google_sub == sub))
+    if by_sub is not None:
+        return await _existing_context(session, by_sub)
+
+    by_email = await session.scalar(
+        select(User).where(User.email == email).with_for_update()
+    )
+    if by_email is not None:
+        if by_email.google_sub is not None and by_email.google_sub != sub:
+            raise GoogleAccountConflict
+        if by_email.google_sub is None:
+            by_email.google_sub = sub
+            try:
+                await session.flush()
+            except IntegrityError as exc:
+                if _constraint_name(exc) == "uq_users_google_sub":
+                    raise GoogleAccountConflict from exc
+                raise
+        return await _existing_context(session, by_email)
+
+    user = User(
+        email=email,
+        name=_google_person_name(claims.name, email),
+        password_hash=None,
+        google_sub=sub,
+    )
+    session.add(user)
+    try:
+        await session.flush()
+    except IntegrityError as exc:
+        if _constraint_name(exc) in {"uq_users_email", "uq_users_google_sub"}:
+            raise GoogleAccountConflict from exc
+        raise
+    workspace, membership = await create_owner_workspace(session, user)
+    return AuthContext(user=user, workspace=workspace, role=membership.role)
+
+
+async def load_user_context(
+    session: AsyncSession,
+    user_id: uuid.UUID,
+) -> AuthContext | None:
+    """Load the user and one membership.
+
+    Owner memberships win. Otherwise the oldest membership wins.
+    """
+    owner_first = case(
+        (WorkspaceMember.role == MemberRole.OWNER.value, 0),
+        else_=1,
+    )
+    row = (
+        await session.execute(
+            select(User, Workspace, WorkspaceMember)
+            .join(WorkspaceMember, WorkspaceMember.user_id == User.id)
+            .join(Workspace, Workspace.id == WorkspaceMember.workspace_id)
+            .where(User.id == user_id)
+            .order_by(owner_first, WorkspaceMember.created_at, WorkspaceMember.id)
+            .limit(1)
+        )
+    ).first()
+    if row is None:
+        return None
+    user, workspace, membership = row
+    return AuthContext(user=user, workspace=workspace, role=membership.role)
+
+
+async def _existing_context(session: AsyncSession, user: User) -> AuthContext:
+    context = await load_user_context(session, user.id)
+    if context is None:
+        raise InvalidCredentials
+    return context
+
+
+async def _user_by_email(session: AsyncSession, email: str) -> User | None:
+    return await session.scalar(select(User).where(User.email == email))
+
+
+def _require_name(name: str) -> str:
+    trimmed = name.strip()
+    if not trimmed:
+        raise ValueError("name must not be blank")
+    if len(trimmed) > _MAX_NAME_LENGTH:
+        raise ValueError("name must be at most 200 characters")
+    return trimmed
+
+
+def _require_password(password: str) -> None:
+    if len(password) < _MIN_PASSWORD_LENGTH or len(password) > _MAX_PASSWORD_LENGTH:
+        raise ValueError("password must be between 8 and 128 characters")
+
+
+def _google_person_name(google_name: str | None, email: str) -> str:
+    candidate = (google_name or "").strip()
+    if not candidate:
+        candidate = email.split("@", 1)[0].strip()
+    if not candidate:
+        candidate = "user"
+    candidate = candidate[:_MAX_NAME_LENGTH].strip()
+    return candidate or "user"
+
+
+def _constraint_name(exc: IntegrityError) -> str | None:
+    orig = getattr(exc, "orig", None)
+    seen: set[int] = set()
+    while orig is not None and id(orig) not in seen:
+        seen.add(id(orig))
+        name = getattr(orig, "constraint_name", None)
+        if name:
+            return str(name)
+        orig = getattr(orig, "orig", None) or getattr(orig, "__cause__", None)
+    text = str(exc.orig) if exc.orig is not None else str(exc)
+    for name in ("uq_users_email", "uq_users_google_sub"):
+        if name in text:
+            return name
+    return None
