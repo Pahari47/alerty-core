@@ -3,11 +3,11 @@
 from alertify.db.models.delivery import Channel
 from alertify.notifications.channels._url import require_http_url
 from alertify.notifications.errors import DeliveryError
-from alertify.notifications.message import AlertMessage
+from alertify.notifications.message import ChannelMessage
 from alertify.notifications.transport import Transport, raise_for_status
 
 
-async def send(message: AlertMessage, channel: Channel, transport: Transport) -> None:
+async def send(message: ChannelMessage, channel: Channel, transport: Transport) -> None:
     url, secret = _destination(channel.config)
     headers = None
     if secret:
@@ -31,3 +31,12 @@ def _destination(config: object) -> tuple[str, str | None]:
     if not isinstance(secret, str):
         raise DeliveryError("Invalid channel config", retryable=False)
     return url, secret
+
+
+def stored_config(config: object) -> dict[str, str]:
+    """Webhook config to save. An empty secret is omitted. Checks match ``send``."""
+    url, secret = _destination(config)
+    stored = {"url": url}
+    if secret:
+        stored["secret"] = secret
+    return stored

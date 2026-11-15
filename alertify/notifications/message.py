@@ -2,9 +2,22 @@
 
 import uuid
 from datetime import datetime, timezone
+from typing import Protocol
 
 from alertify.db.models.enums import EventType
 from alertify.notifications.errors import DeliveryError
+
+
+class ChannelMessage(Protocol):
+    """What a channel sender reads. The text carries no destination secret."""
+
+    @property
+    def subject(self) -> str: ...
+
+    @property
+    def text(self) -> str: ...
+
+    def webhook_body(self) -> dict[str, str]: ...
 
 
 class AlertMessage:

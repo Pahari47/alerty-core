@@ -5,11 +5,11 @@ from email_validator import EmailNotValidError, validate_email
 from alertify.config import settings
 from alertify.db.models.delivery import Channel
 from alertify.notifications.errors import DeliveryError
-from alertify.notifications.message import AlertMessage
+from alertify.notifications.message import ChannelMessage
 from alertify.notifications.transport import Transport
 
 
-async def send(message: AlertMessage, channel: Channel, transport: Transport) -> None:
+async def send(message: ChannelMessage, channel: Channel, transport: Transport) -> None:
     recipient = _recipient(channel.config)
     host = settings.smtp_host.strip()
     sender = settings.smtp_from.strip()
@@ -39,3 +39,8 @@ def _recipient(config: object) -> str:
     except EmailNotValidError:
         raise DeliveryError("Invalid channel config", retryable=False) from None
     return parsed.normalized
+
+
+def stored_config(config: object) -> dict[str, str]:
+    """Email config to save. The address check is the one ``send`` uses."""
+    return {"to": _recipient(config)}

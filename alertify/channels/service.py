@@ -1,0 +1,215 @@
+"""Create and edit notification channels, and send one test alert.
+
+Config is checked with the channel senders. This module does not log config,
+tokens, or webhook URLs. Database functions flush and do not commit.
+"""
+
+import uuid
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from alertify.channels.errors import ChannelNotFound, InvalidChannel
+from alertify.db.models.delivery import Channel
+from alertify.db.models.enums import ChannelType
+from alertify.notifications.channels import email, slack, telegram, webhook
+from alertify.notifications.errors import DeliveryError
+from alertify.notifications.transport import Transport, default_transport
+
+_NAME_MAX = 200
+_TEST_TEXT = "Alertify test alert."
+
+ChannelSender = Callable[[Channel], Awaitable[None]]
+
+
+class _UnsetType:
+    pass
+
+
+_UNSET = _UnsetType()
+
+_CONFIG = {
+    ChannelType.EMAIL.value: email.stored_config,
+    ChannelType.SLACK.value: slack.stored_config,
+    ChannelType.TELEGRAM.value: telegram.stored_config,
+    ChannelType.WEBHOOK.value: webhook.stored_config,
+}
+
+_SENDERS = {
+    ChannelType.EMAIL.value: email.send,
+    ChannelType.SLACK.value: slack.send,
+    ChannelType.TELEGRAM.value: telegram.send,
+    ChannelType.WEBHOOK.value: webhook.send,
+}
+
+
+class _TestAlert:
+    """The fixed test sentence. Email uses it as subject and body."""
+
+    @property
+    def subject(self) -> str:
+        return _TEST_TEXT
+
+    @property
+    def text(self) -> str:
+        return _TEST_TEXT
+
+    def webhook_body(self) -> dict[str, str]:
+        return {"event": "channel.test", "message": _TEST_TEXT}
+
+
+async def create_channel(
+    session: AsyncSession,
+    workspace_id: uuid.UUID,
+    *,
+    name: str,
+    type: str,
+    config: object,
+    enabled: bool = True,
+) -> Channel:
+    """Insert a channel. ``enabled`` defaults to true. Type cannot be changed later."""
+    cleaned_name = _require_name(name)
+    cleaned_type, stored = _require_config(type, config)
+    cleaned_enabled = _require_enabled(enabled)
+    channel = Channel(
+        workspace_id=workspace_id,
+        name=cleaned_name,
+        type=cleaned_type,
+        config=stored,
+        enabled=cleaned_enabled,
+    )
+    session.add(channel)
+    await session.flush()
+    await session.refresh(channel)
+    return channel
+
+
+async def list_channels(
+    session: AsyncSession,
+    workspace_id: uuid.UUID,
+) -> list[Channel]:
+    """List this workspace's channels, newest first."""
+    statement = (
+        select(Channel)
+        .where(Channel.workspace_id == workspace_id)
+        .order_by(Channel.created_at.desc(), Channel.id.desc())
+    )
+    return list(await session.scalars(statement))
+
+
+async def update_channel(
+    session: AsyncSession,
+    workspace_id: uuid.UUID,
+    channel_id: uuid.UUID,
+    *,
+    name: object = _UNSET,
+    config: object = _UNSET,
+    enabled: object = _UNSET,
+    channel_type: object = _UNSET,
+) -> Channel:
+    """Change name, config, or enabled. A different type is rejected.
+
+    Omitted fields stay as they are. Config is replaced, not merged.
+    """
+    channel = await get_channel(session, workspace_id, channel_id)
+    if channel_type is not _UNSET and channel_type != channel.type:
+        raise InvalidChannel("Channel type cannot be changed.")
+    new_name = _UNSET if name is _UNSET else _require_name(name)
+    new_config = _UNSET if config is _UNSET else _require_config(channel.type, config)[1]
+    new_enabled = _UNSET if enabled is _UNSET else _require_enabled(enabled)
+
+    if isinstance(new_name, str):
+        channel.name = new_name
+    if isinstance(new_config, dict):
+        channel.config = new_config
+    if isinstance(new_enabled, bool):
+        channel.enabled = new_enabled
+    await session.flush()
+    await session.refresh(channel)
+    return channel
+
+
+async def delete_channel(
+    session: AsyncSession,
+    workspace_id: uuid.UUID,
+    channel_id: uuid.UUID,
+) -> None:
+    """Delete the channel. Existing notification rows cascade with it."""
+    channel = await get_channel(session, workspace_id, channel_id)
+    await session.delete(channel)
+    await session.flush()
+
+
+async def get_channel(
+    session: AsyncSession,
+    workspace_id: uuid.UUID,
+    channel_id: uuid.UUID,
+) -> Channel:
+    """Return the channel in this workspace, or the same error as a missing id."""
+    channel = await session.scalar(
+        select(Channel).where(
+            Channel.id == channel_id,
+            Channel.workspace_id == workspace_id,
+        )
+    )
+    if channel is None:
+        raise ChannelNotFound
+    return channel
+
+
+async def send_test_alert(
+    session: AsyncSession,
+    workspace_id: uuid.UUID,
+    channel_id: uuid.UUID,
+    sender: ChannelSender,
+) -> None:
+    """Deliver one test alert through ``sender``. This writes no rows.
+
+    A disabled channel is still passed to ``sender``. A missing channel raises
+    ChannelNotFound before ``sender`` is called.
+    """
+    channel = await get_channel(session, workspace_id, channel_id)
+    await sender(channel)
+
+
+async def deliver_test_alert(
+    channel: Channel,
+    transport: Transport | None = None,
+) -> None:
+    """Send ``Alertify test alert.`` with the channel's real sender.
+
+    Uses ``transport`` when the caller supplies one, otherwise the process
+    HTTP and SMTP transport. Enabled is ignored. Nothing is written.
+    """
+    send = _SENDERS.get(channel.type)
+    if send is None:
+        raise DeliveryError("Unsupported channel type", retryable=False)
+    chosen = default_transport if transport is None else transport
+    await send(_TestAlert(), channel, chosen)
+
+
+def _require_name(name: object) -> str:
+    if not isinstance(name, str):
+        raise InvalidChannel("Name must be a string.")
+    trimmed = name.strip()
+    if not trimmed or len(trimmed) > _NAME_MAX:
+        raise InvalidChannel("Name must be between 1 and 200 characters.")
+    return trimmed
+
+
+def _require_enabled(enabled: object) -> bool:
+    if not isinstance(enabled, bool):
+        raise InvalidChannel("Enabled must be a boolean.")
+    return enabled
+
+
+def _require_config(channel_type: object, config: object) -> tuple[str, dict[str, Any]]:
+    if not isinstance(channel_type, str) or channel_type not in _CONFIG:
+        raise InvalidChannel("Invalid channel type")
+    try:
+        stored = _CONFIG[channel_type](config)
+    except DeliveryError as exc:
+        raise InvalidChannel("Invalid channel config") from exc
+    return channel_type, stored

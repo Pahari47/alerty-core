@@ -2,11 +2,11 @@
 
 from alertify.db.models.delivery import Channel
 from alertify.notifications.errors import DeliveryError
-from alertify.notifications.message import AlertMessage
+from alertify.notifications.message import ChannelMessage
 from alertify.notifications.transport import Transport, raise_for_status
 
 
-async def send(message: AlertMessage, channel: Channel, transport: Transport) -> None:
+async def send(message: ChannelMessage, channel: Channel, transport: Transport) -> None:
     token, chat_id = _destination(channel.config)
     response = await transport.request(
         "POST",
@@ -26,3 +26,9 @@ def _destination(config: object) -> tuple[str, str]:
     if not isinstance(chat_id, str) or not chat_id.strip():
         raise DeliveryError("Invalid channel config", retryable=False)
     return token.strip(), chat_id.strip()
+
+
+def stored_config(config: object) -> dict[str, str]:
+    """Telegram config to save. The token and chat checks are the ones ``send`` uses."""
+    token, chat_id = _destination(config)
+    return {"bot_token": token, "chat_id": chat_id}
