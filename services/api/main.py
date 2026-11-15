@@ -4,7 +4,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from alertify.config import settings
-from services.api.routers import auth, health, monitors
+from services.api.routers import auth, health, monitors, projects
 
 app = FastAPI(title=settings.app_name)
 
@@ -19,3 +19,4 @@ app.add_middleware(
 app.include_router(health.router)
 app.include_router(auth.router)
 app.include_router(monitors.router)
+app.include_router(projects.router)
