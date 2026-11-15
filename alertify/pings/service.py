@@ -1,8 +1,9 @@
-"""Record a heartbeat ping and apply the status rule for its kind.
+"""Record a heartbeat ping and list recent pings for a monitor.
 
-Flushes and does not commit. The caller owns the transaction.
+Writes flush and do not commit. The caller owns the transaction.
 """
 
+import uuid
 from datetime import datetime
 
 from sqlalchemy import select
@@ -10,8 +11,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from alertify.db.models.enums import PingKind
 from alertify.db.models.monitoring import Monitor, Ping
+from alertify.monitors.service import get_monitor
 from alertify.monitors.status import mark_failed, mark_started, mark_succeeded
 from alertify.pings.errors import PingNotFound
+
+_LATEST = 50
 
 
 async def record_ping(
@@ -42,6 +46,28 @@ async def record_ping(
     else:
         await mark_failed(session, monitor, moment)
     return monitor
+
+
+async def list_pings(
+    session: AsyncSession,
+    workspace_id: uuid.UUID,
+    monitor_id: uuid.UUID,
+) -> list[Ping]:
+    """Return the latest 50 pings for this monitor, newest first.
+
+    A monitor outside the workspace raises the same error as a missing id.
+    """
+    await get_monitor(session, workspace_id, monitor_id)
+    statement = (
+        select(Ping)
+        .where(
+            Ping.workspace_id == workspace_id,
+            Ping.monitor_id == monitor_id,
+        )
+        .order_by(Ping.received_at.desc(), Ping.id.desc())
+        .limit(_LATEST)
+    )
+    return list(await session.scalars(statement))
 
 
 def _require_aware(now: datetime) -> datetime:

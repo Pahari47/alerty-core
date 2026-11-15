@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 
 from alertify.config import settings
 from alertify.db.models.enums import ScheduleType
-from alertify.db.models.monitoring import Monitor
+from alertify.db.models.monitoring import Incident, Monitor, Ping
 
 _SECONDS_PER_HOUR = 3600
 _SECONDS_PER_MINUTE = 60
@@ -79,6 +79,30 @@ def to_monitor_response(monitor: Monitor) -> MonitorResponse:
         last_ping_at=monitor.last_ping_at,
         created_at=monitor.created_at,
         updated_at=monitor.updated_at,
+    )
+
+
+class PingResponse(BaseModel):
+    id: uuid.UUID
+    kind: str
+    received_at: datetime
+
+
+class IncidentResponse(BaseModel):
+    id: uuid.UUID
+    started_at: datetime
+    resolved_at: datetime | None
+
+
+def to_ping_response(ping: Ping) -> PingResponse:
+    return PingResponse(id=ping.id, kind=ping.kind, received_at=ping.received_at)
+
+
+def to_incident_response(incident: Incident) -> IncidentResponse:
+    return IncidentResponse(
+        id=incident.id,
+        started_at=incident.started_at,
+        resolved_at=incident.resolved_at,
     )
 
 

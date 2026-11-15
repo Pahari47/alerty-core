@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from alertify.auth.service import AuthContext
+from alertify.incidents import list_incidents
 from alertify.monitors import (
     InvalidMonitor,
     MonitorConflict,
@@ -22,12 +23,17 @@ from alertify.monitors import (
     resume_monitor,
     update_monitor,
 )
+from alertify.pings import list_pings
 from services.api.deps import get_current_context, get_session
 from services.api.monitor_schemas import (
+    IncidentResponse,
     MonitorCreateRequest,
     MonitorResponse,
     MonitorUpdateRequest,
+    PingResponse,
+    to_incident_response,
     to_monitor_response,
+    to_ping_response,
 )
 
 router = APIRouter(prefix="/v1/monitors", tags=["monitors"])
@@ -82,6 +88,32 @@ async def list_monitors_route(
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
     return [to_monitor_response(monitor) for monitor in monitors]
+
+
+@router.get("/{monitor_id}/pings", response_model=list[PingResponse])
+async def list_pings_route(
+    monitor_id: UUID,
+    context: AuthContext = Depends(get_current_context),
+    session: AsyncSession = Depends(get_session),
+) -> list[PingResponse]:
+    try:
+        pings = await list_pings(session, context.workspace.id, monitor_id)
+    except _DOMAIN_ERRORS as exc:
+        _raise_domain(exc)
+    return [to_ping_response(ping) for ping in pings]
+
+
+@router.get("/{monitor_id}/incidents", response_model=list[IncidentResponse])
+async def list_incidents_route(
+    monitor_id: UUID,
+    context: AuthContext = Depends(get_current_context),
+    session: AsyncSession = Depends(get_session),
+) -> list[IncidentResponse]:
+    try:
+        incidents = await list_incidents(session, context.workspace.id, monitor_id)
+    except _DOMAIN_ERRORS as exc:
+        _raise_domain(exc)
+    return [to_incident_response(incident) for incident in incidents]
 
 
 @router.get("/{monitor_id}", response_model=MonitorResponse)
