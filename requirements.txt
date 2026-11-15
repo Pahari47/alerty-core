@@ -19,3 +19,6 @@ email-validator==2.3.0
 
 # schedules, cron next-run
 croniter==7.0.0
+
+# Outbound channel HTTP. Email uses the stdlib SMTP client.
+httpx==0.28.1

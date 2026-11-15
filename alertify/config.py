@@ -32,6 +32,14 @@ class Settings(BaseSettings):
     ping_rate_limit_per_minute: int = Field(default=60, gt=0)
     ping_rate_limit_burst: int = Field(default=10, gt=0)
     worker_poll_seconds: int = Field(default=60, gt=0)
+    # Empty host or from-address means email is not configured. The API still starts.
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_from: str = ""
+    smtp_starttls: bool = True
+    forwarder_poll_seconds: int = Field(default=15, gt=0)
 
     model_config = SettingsConfigDict(
         env_file=_BACKEND_ROOT / ".env",
