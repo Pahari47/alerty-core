@@ -1,10 +1,12 @@
 """Request dependencies. Business rules stay in alertify."""
 
 from collections.abc import AsyncIterator, Callable
+from datetime import datetime, timezone
 
-from fastapi import Cookie, Depends, HTTPException
+from fastapi import Cookie, Depends, Header, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from alertify.api_keys import authenticate_api_key
 from alertify.auth.errors import InvalidToken
 from alertify.auth.google import GoogleClaims, verify_google_id_token
 from alertify.auth.service import AuthContext, load_user_context
@@ -32,6 +34,38 @@ async def get_current_context(
     session: AsyncSession = Depends(get_session),
     session_token: str | None = Cookie(default=None, alias=settings.auth_cookie_name),
 ) -> AuthContext:
+    """Cookie session for /v1/auth. A bearer token is not accepted here."""
+    return await _context_from_cookie(session, session_token)
+
+
+async def get_workspace_context(
+    session: AsyncSession = Depends(get_session),
+    session_token: str | None = Cookie(default=None, alias=settings.auth_cookie_name),
+    authorization: str | None = Header(default=None),
+) -> AuthContext:
+    """Workspace caller for project, monitor, channel, and API key routes.
+
+    A present Authorization header must be a bearer key. The session cookie is
+    ignored in that case. With no Authorization header, the cookie is used.
+    A successful bearer check commits last_used_at before the route runs.
+    """
+    if authorization is not None:
+        context = await authenticate_api_key(
+            session,
+            _bearer_token(authorization),
+            datetime.now(timezone.utc),
+        )
+        if context is None:
+            raise HTTPException(status_code=401, detail="Not authenticated")
+        await session.commit()
+        return context
+    return await _context_from_cookie(session, session_token)
+
+
+async def _context_from_cookie(
+    session: AsyncSession,
+    session_token: str | None,
+) -> AuthContext:
     if not session_token:
         raise HTTPException(status_code=401, detail="Not authenticated")
     try:
@@ -42,3 +76,10 @@ async def get_current_context(
     if context is None:
         raise HTTPException(status_code=401, detail="Not authenticated")
     return context
+
+
+def _bearer_token(authorization: str) -> str:
+    parts = authorization.split()
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    return parts[1]

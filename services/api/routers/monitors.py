@@ -24,7 +24,7 @@ from alertify.monitors import (
     update_monitor,
 )
 from alertify.pings import list_pings
-from services.api.deps import get_current_context, get_session
+from services.api.deps import get_session, get_workspace_context
 from services.api.monitor_schemas import (
     IncidentResponse,
     MonitorCreateRequest,
@@ -50,7 +50,7 @@ _DOMAIN_ERRORS = (
 @router.post("", status_code=201, response_model=MonitorResponse)
 async def create_monitor_route(
     body: MonitorCreateRequest,
-    context: AuthContext = Depends(get_current_context),
+    context: AuthContext = Depends(get_workspace_context),
     session: AsyncSession = Depends(get_session),
 ) -> MonitorResponse:
     now = datetime.now(timezone.utc)
@@ -75,7 +75,7 @@ async def create_monitor_route(
 async def list_monitors_route(
     project_id: UUID | None = None,
     tag: str | None = None,
-    context: AuthContext = Depends(get_current_context),
+    context: AuthContext = Depends(get_workspace_context),
     session: AsyncSession = Depends(get_session),
 ) -> list[MonitorResponse]:
     try:
@@ -93,7 +93,7 @@ async def list_monitors_route(
 @router.get("/{monitor_id}/pings", response_model=list[PingResponse])
 async def list_pings_route(
     monitor_id: UUID,
-    context: AuthContext = Depends(get_current_context),
+    context: AuthContext = Depends(get_workspace_context),
     session: AsyncSession = Depends(get_session),
 ) -> list[PingResponse]:
     try:
@@ -106,7 +106,7 @@ async def list_pings_route(
 @router.get("/{monitor_id}/incidents", response_model=list[IncidentResponse])
 async def list_incidents_route(
     monitor_id: UUID,
-    context: AuthContext = Depends(get_current_context),
+    context: AuthContext = Depends(get_workspace_context),
     session: AsyncSession = Depends(get_session),
 ) -> list[IncidentResponse]:
     try:
@@ -119,7 +119,7 @@ async def list_incidents_route(
 @router.get("/{monitor_id}", response_model=MonitorResponse)
 async def get_monitor_route(
     monitor_id: UUID,
-    context: AuthContext = Depends(get_current_context),
+    context: AuthContext = Depends(get_workspace_context),
     session: AsyncSession = Depends(get_session),
 ) -> MonitorResponse:
     try:
@@ -133,7 +133,7 @@ async def get_monitor_route(
 async def update_monitor_route(
     monitor_id: UUID,
     body: MonitorUpdateRequest,
-    context: AuthContext = Depends(get_current_context),
+    context: AuthContext = Depends(get_workspace_context),
     session: AsyncSession = Depends(get_session),
 ) -> MonitorResponse:
     now = datetime.now(timezone.utc)
@@ -154,7 +154,7 @@ async def update_monitor_route(
 @router.delete("/{monitor_id}", status_code=204)
 async def delete_monitor_route(
     monitor_id: UUID,
-    context: AuthContext = Depends(get_current_context),
+    context: AuthContext = Depends(get_workspace_context),
     session: AsyncSession = Depends(get_session),
 ) -> Response:
     try:
@@ -168,7 +168,7 @@ async def delete_monitor_route(
 @router.post("/{monitor_id}/pause", response_model=MonitorResponse)
 async def pause_monitor_route(
     monitor_id: UUID,
-    context: AuthContext = Depends(get_current_context),
+    context: AuthContext = Depends(get_workspace_context),
     session: AsyncSession = Depends(get_session),
 ) -> MonitorResponse:
     now = datetime.now(timezone.utc)
@@ -188,7 +188,7 @@ async def pause_monitor_route(
 @router.post("/{monitor_id}/resume", response_model=MonitorResponse)
 async def resume_monitor_route(
     monitor_id: UUID,
-    context: AuthContext = Depends(get_current_context),
+    context: AuthContext = Depends(get_workspace_context),
     session: AsyncSession = Depends(get_session),
 ) -> MonitorResponse:
     now = datetime.now(timezone.utc)
