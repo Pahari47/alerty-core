@@ -1,0 +1,907 @@
+"""Channel requests and the delivery queue. No live network calls."""
+
+from __future__ import annotations
+
+import logging
+import uuid
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+import httpx
+import pytest
+from sqlalchemy import func, select
+
+from alertify.auth.service import signup
+from alertify.config import settings
+from alertify.db.models.delivery import Channel, Event, Notification, NotificationAttempt
+from alertify.db.models.monitoring import Monitor
+from alertify.db.session import session_factory
+from alertify.monitors import create_monitor
+from alertify.monitors.status import mark_monitor_down, mark_paused, mark_resumed, mark_succeeded
+from alertify.notifications import DeliveryError, deliver_one, enqueue_one, send
+from alertify.notifications.message import AlertMessage
+from alertify.notifications.transport import HttpxSmtpTransport, error_from_httpx, raise_for_status
+
+UTC = timezone.utc
+_PASSWORD = "correct-horse"
+_INTERVAL = {"type": "interval", "every": 30, "unit": "minutes"}
+_NOW = datetime(2026, 3, 13, 15, 0, tzinfo=UTC)
+_LATER = datetime(2026, 3, 13, 16, 0, tzinfo=UTC)
+_OCCURRED = datetime(2026, 3, 13, 15, 4, tzinfo=UTC)
+_MONITOR_ID = uuid.UUID("11111111-1111-1111-1111-111111111111")
+_WORKSPACE_ID = uuid.UUID("22222222-2222-2222-2222-222222222222")
+_DOWN_TEXT = "Nightly backup is down. 2026-03-13 15:04:00 UTC"
+_RECOVERED_TEXT = "Nightly backup has recovered. 2026-03-13 15:04:00 UTC"
+_SLACK_URL = "https://hooks.slack.com/services/T00/B00/secret"
+_TELEGRAM_TOKEN = "123456:ABC-DEF"
+_WEBHOOK_URL = "https://ops.example.com/hooks/alertify"
+_WEBHOOK_SECRET = "top-secret"
+
+
+class FakeTransport:
+    """Records requests and mail. Raises or returns a status, and never dials out."""
+
+    def __init__(self, *, status_code: int = 200, error: Exception | None = None) -> None:
+        self.status_code = status_code
+        self.error = error
+        self.requests: list[dict[str, Any]] = []
+        self.emails: list[dict[str, Any]] = []
+
+    async def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        json: dict[str, Any],
+        headers: dict[str, str] | None = None,
+    ) -> Any:
+        self.requests.append(
+            {
+                "method": method,
+                "url": url,
+                "json": json,
+                "headers": dict(headers or {}),
+            }
+        )
+        if self.error is not None:
+            raise self.error
+        return type("Response", (), {"status_code": self.status_code})()
+
+    async def send_mail(self, **kwargs: Any) -> None:
+        self.emails.append(kwargs)
+        if self.error is not None:
+            raise self.error
+
+
+def _message(event_type: str = "monitor.down") -> AlertMessage:
+    return AlertMessage(
+        monitor_name="Nightly backup",
+        event_type=event_type,
+        occurred_at=_OCCURRED,
+        monitor_id=_MONITOR_ID,
+        workspace_id=_WORKSPACE_ID,
+    )
+
+
+def _channel(
+    channel_type: str,
+    config: dict[str, Any],
+    *,
+    enabled: bool = True,
+    name: str = "Alerts",
+) -> Channel:
+    return Channel(
+        workspace_id=_WORKSPACE_ID,
+        name=name,
+        type=channel_type,
+        config=config,
+        enabled=enabled,
+    )
+
+
+def test_message_text_includes_the_utc_time() -> None:
+    down = _message("monitor.down")
+    assert down.sentence == "Nightly backup is down."
+    assert down.subject == "Nightly backup is down."
+    assert down.text == _DOWN_TEXT
+    recovered = _message("monitor.recovered")
+    assert recovered.sentence == "Nightly backup has recovered."
+    assert recovered.text == _RECOVERED_TEXT
+    with pytest.raises(DeliveryError) as caught:
+        _ = _message("monitor.paused").text
+    assert caught.value.retryable is False
+    assert "http" not in str(caught.value)
+
+
+async def test_email_builds_the_message(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "smtp_host", "smtp.example.com")
+    monkeypatch.setattr(settings, "smtp_port", 2525)
+    monkeypatch.setattr(settings, "smtp_username", "mailer")
+    monkeypatch.setattr(settings, "smtp_password", "smtp-secret")
+    monkeypatch.setattr(settings, "smtp_from", "alerts@example.com")
+    monkeypatch.setattr(settings, "smtp_starttls", True)
+    transport = FakeTransport()
+    await send(_message(), _channel("email", {"to": "ada@example.com"}), transport)
+    assert transport.requests == []
+    assert transport.emails == [
+        {
+            "host": "smtp.example.com",
+            "port": 2525,
+            "username": "mailer",
+            "password": "smtp-secret",
+            "sender": "alerts@example.com",
+            "recipient": "ada@example.com",
+            "subject": "Nightly backup is down.",
+            "body": _DOWN_TEXT,
+            "starttls": True,
+        }
+    ]
+
+    monkeypatch.setattr(settings, "smtp_starttls", False)
+    recovered = FakeTransport()
+    await send(
+        _message("monitor.recovered"),
+        _channel("email", {"to": "ada@example.com"}),
+        recovered,
+    )
+    assert recovered.emails[0]["subject"] == "Nightly backup has recovered."
+    assert recovered.emails[0]["body"] == _RECOVERED_TEXT
+    assert recovered.emails[0]["starttls"] is False
+
+
+async def test_email_not_configured_is_permanent(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "smtp_host", "")
+    monkeypatch.setattr(settings, "smtp_from", "")
+    monkeypatch.setattr(settings, "smtp_password", "smtp-secret")
+    transport = FakeTransport()
+    with pytest.raises(DeliveryError) as caught:
+        await send(_message(), _channel("email", {"to": "ada@example.com"}), transport)
+    assert caught.value.retryable is False
+    assert str(caught.value) == "Email is not configured"
+    assert "smtp-secret" not in str(caught.value)
+    assert transport.emails == []
+
+    monkeypatch.setattr(settings, "smtp_host", "smtp.example.com")
+    with pytest.raises(DeliveryError) as missing_from:
+        await send(_message(), _channel("email", {"to": "ada@example.com"}), transport)
+    assert missing_from.value.retryable is False
+    assert transport.emails == []
+
+
+async def test_slack_posts_text() -> None:
+    transport = FakeTransport()
+    await send(_message(), _channel("slack", {"webhook_url": _SLACK_URL}), transport)
+    assert transport.emails == []
+    assert transport.requests == [
+        {
+            "method": "POST",
+            "url": _SLACK_URL,
+            "json": {"text": _DOWN_TEXT},
+            "headers": {},
+        }
+    ]
+
+
+async def test_telegram_posts_chat_and_text() -> None:
+    transport = FakeTransport()
+    await send(
+        _message(),
+        _channel("telegram", {"bot_token": _TELEGRAM_TOKEN, "chat_id": "42"}),
+        transport,
+    )
+    assert len(transport.requests) == 1
+    request = transport.requests[0]
+    assert request["method"] == "POST"
+    assert request["json"] == {"chat_id": "42", "text": _DOWN_TEXT}
+    assert request["headers"] == {}
+    assert request["url"] == f"https://api.telegram.org/bot{_TELEGRAM_TOKEN}/sendMessage"
+
+    failed = FakeTransport(status_code=400)
+    with pytest.raises(DeliveryError) as caught:
+        await send(
+            _message(),
+            _channel("telegram", {"bot_token": _TELEGRAM_TOKEN, "chat_id": "42"}),
+            failed,
+        )
+    assert caught.value.retryable is False
+    assert _TELEGRAM_TOKEN not in str(caught.value)
+    assert "api.telegram.org" not in str(caught.value)
+
+
+async def test_webhook_posts_json_and_bearer_only_with_a_secret() -> None:
+    body = {
+        "event": "monitor.down",
+        "monitor_id": str(_MONITOR_ID),
+        "monitor_name": "Nightly backup",
+        "occurred_at": "2026-03-13T15:04:00+00:00",
+        "workspace_id": str(_WORKSPACE_ID),
+    }
+    with_secret = FakeTransport()
+    await send(
+        _message(),
+        _channel("webhook", {"url": _WEBHOOK_URL, "secret": _WEBHOOK_SECRET}),
+        with_secret,
+    )
+    assert with_secret.requests == [
+        {
+            "method": "POST",
+            "url": _WEBHOOK_URL,
+            "json": body,
+            "headers": {"Authorization": f"Bearer {_WEBHOOK_SECRET}"},
+        }
+    ]
+
+    open_hook = FakeTransport()
+    await send(
+        _message(),
+        _channel("webhook", {"url": "http://ops.example.com/hooks/alertify"}),
+        open_hook,
+    )
+    assert open_hook.requests[0]["headers"] == {}
+    assert open_hook.requests[0]["url"] == "http://ops.example.com/hooks/alertify"
+    assert open_hook.requests[0]["json"] == body
+
+    blank_secret = FakeTransport()
+    await send(
+        _message(),
+        _channel("webhook", {"url": _WEBHOOK_URL, "secret": ""}),
+        blank_secret,
+    )
+    assert blank_secret.requests[0]["headers"] == {}
+
+
+@pytest.mark.parametrize(
+    ("channel_type", "config"),
+    [
+        ("email", {}),
+        ("email", {"to": "not-an-email"}),
+        ("slack", {}),
+        ("slack", {"webhook_url": "http://hooks.slack.com/services/T/B/x"}),
+        ("telegram", {"bot_token": _TELEGRAM_TOKEN}),
+        ("telegram", {"bot_token": "", "chat_id": "42"}),
+        ("telegram", {"bot_token": _TELEGRAM_TOKEN, "chat_id": 42}),
+        ("webhook", {}),
+        ("webhook", {"url": "ftp://ops.example.com/hook"}),
+        ("webhook", {"url": _WEBHOOK_URL, "secret": 12}),
+    ],
+)
+async def test_invalid_config_is_permanent(channel_type: str, config: dict[str, Any]) -> None:
+    transport = FakeTransport()
+    with pytest.raises(DeliveryError) as caught:
+        await send(_message(), _channel(channel_type, config), transport)
+    assert caught.value.retryable is False
+    assert str(caught.value) == "Invalid channel config"
+    assert transport.requests == []
+    assert transport.emails == []
+    assert _SLACK_URL not in str(caught.value)
+    assert _TELEGRAM_TOKEN not in str(caught.value)
+
+
+async def test_disabled_and_unknown_channels_are_permanent() -> None:
+    transport = FakeTransport()
+    with pytest.raises(DeliveryError) as disabled:
+        await send(
+            _message(),
+            _channel("slack", {"webhook_url": _SLACK_URL}, enabled=False),
+            transport,
+        )
+    assert disabled.value.retryable is False
+    assert str(disabled.value) == "Channel is disabled"
+
+    with pytest.raises(DeliveryError) as unknown:
+        await send(_message(), _channel("sms", {}), transport)
+    assert unknown.value.retryable is False
+    assert str(unknown.value) == "Unsupported channel type"
+    assert transport.requests == []
+
+
+async def test_default_transport_does_not_log_the_request_url(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(204)
+
+    outbound = HttpxSmtpTransport(
+        client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    url = f"https://api.telegram.org/bot{_TELEGRAM_TOKEN}/sendMessage"
+    with caplog.at_level(logging.DEBUG):
+        response = await outbound.request(
+            "POST",
+            url,
+            json={"chat_id": "42", "text": _DOWN_TEXT},
+        )
+    assert response.status_code == 204
+    assert _TELEGRAM_TOKEN not in caplog.text
+    assert "api.telegram.org" not in caplog.text
+
+
+def test_http_status_and_connection_errors() -> None:
+    raise_for_status(200)
+    raise_for_status(204)
+    with pytest.raises(DeliveryError) as bad:
+        raise_for_status(400)
+    assert bad.value.retryable is False
+    assert str(bad.value) == "HTTP 400"
+    with pytest.raises(DeliveryError) as limited:
+        raise_for_status(429)
+    assert limited.value.retryable is True
+    with pytest.raises(DeliveryError) as unavailable:
+        raise_for_status(503)
+    assert unavailable.value.retryable is True
+
+    secret_url = "https://hooks.slack.com/services/T00/B00/secret"
+    connection = error_from_httpx(httpx.ConnectError(secret_url))
+    assert connection is not None
+    assert connection.retryable is True
+    assert str(connection) == "Connection failed"
+    assert "hooks.slack.com" not in str(connection)
+    timeout = error_from_httpx(
+        httpx.ReadTimeout(f"https://api.telegram.org/bot{_TELEGRAM_TOKEN}/sendMessage")
+    )
+    assert timeout is not None
+    assert timeout.retryable is True
+    assert _TELEGRAM_TOKEN not in str(timeout)
+    assert error_from_httpx(RuntimeError("nope")) is None
+
+
+def _slack_config() -> dict[str, str]:
+    return {"webhook_url": _SLACK_URL}
+
+
+def _webhook_config() -> dict[str, str]:
+    return {"url": _WEBHOOK_URL}
+
+
+async def _down(
+    email: str,
+    *,
+    name: str = "Nightly backup",
+    channels: list[tuple[str, dict[str, Any], bool]] | None = None,
+    now: datetime = _NOW,
+) -> dict[str, Any]:
+    async with session_factory() as session:
+        created = await signup(session, "Ada", email, _PASSWORD)
+        monitor = await create_monitor(
+            session,
+            created.workspace.id,
+            name=name,
+            grace_period_seconds=300,
+            project_id=None,
+            tags=[],
+            schedule=_INTERVAL,
+            now=now,
+        )
+        await mark_monitor_down(session, monitor, now)
+        event = await session.scalar(
+            select(Event).where(
+                Event.monitor_id == monitor.id,
+                Event.workspace_id == created.workspace.id,
+                Event.type == "monitor.down",
+            )
+        )
+        assert event is not None
+        stored_channels = []
+        for index, (channel_type, config, enabled) in enumerate(channels or []):
+            channel = Channel(
+                workspace_id=created.workspace.id,
+                name=f"Channel {index}",
+                type=channel_type,
+                config=config,
+                enabled=enabled,
+            )
+            session.add(channel)
+            await session.flush()
+            stored_channels.append(
+                {"id": channel.id, "type": channel.type, "enabled": channel.enabled}
+            )
+        await session.commit()
+        return {
+            "monitor_id": monitor.id,
+            "workspace_id": created.workspace.id,
+            "event_id": event.id,
+            "channels": stored_channels,
+        }
+
+
+async def _enqueue(now: datetime) -> uuid.UUID | None:
+    async with session_factory() as session:
+        try:
+            event = await enqueue_one(session, now)
+            if event is None:
+                await session.rollback()
+                return None
+            event_id = event.id
+            await session.commit()
+            return event_id
+        except Exception:
+            await session.rollback()
+            raise
+
+
+async def _deliver(now: datetime, sender: Any, *, max_attempts: int = 5) -> uuid.UUID | None:
+    async with session_factory() as session:
+        try:
+            notification = await deliver_one(
+                session,
+                now,
+                sender=sender,
+                max_attempts=max_attempts,
+            )
+            if notification is None:
+                await session.rollback()
+                return None
+            notification_id = notification.id
+            await session.commit()
+            return notification_id
+        except Exception:
+            await session.rollback()
+            raise
+
+
+async def _state(event_id: uuid.UUID) -> dict[str, Any]:
+    async with session_factory() as session:
+        event = await session.get(Event, event_id)
+        assert event is not None
+        notes = (
+            await session.scalars(
+                select(Notification)
+                .where(Notification.event_id == event_id)
+                .order_by(Notification.created_at, Notification.id)
+            )
+        ).all()
+        rendered = []
+        for note in notes:
+            attempts = (
+                await session.scalars(
+                    select(NotificationAttempt)
+                    .where(NotificationAttempt.notification_id == note.id)
+                    .order_by(NotificationAttempt.attempt_number)
+                )
+            ).all()
+            rendered.append(
+                {
+                    "id": note.id,
+                    "channel_id": note.channel_id,
+                    "workspace_id": note.workspace_id,
+                    "status": note.status,
+                    "attempt_count": note.attempt_count,
+                    "last_error": note.last_error,
+                    "sent_at": note.sent_at,
+                    "next_attempt_at": note.next_attempt_at,
+                    "attempts": [
+                        {
+                            "number": item.attempt_number,
+                            "status": item.status,
+                            "error": item.error,
+                            "workspace_id": item.workspace_id,
+                        }
+                        for item in attempts
+                    ],
+                }
+            )
+        return {
+            "type": event.type,
+            "processed_at": event.processed_at,
+            "workspace_id": event.workspace_id,
+            "notifications": rendered,
+        }
+
+
+async def _connection_error(message: AlertMessage, channel: Channel) -> None:
+    raise DeliveryError("Connection failed", retryable=True)
+
+
+async def test_retryable_connection_error_stays_pending() -> None:
+    prepared = await _down(
+        "retry-once@example.com",
+        channels=[("slack", _slack_config(), True)],
+    )
+    assert await _enqueue(_NOW) == prepared["event_id"]
+
+    async def sender(message: AlertMessage, channel: Channel) -> None:
+        assert message.monitor_name == "Nightly backup"
+        assert message.event_type == "monitor.down"
+        assert channel.workspace_id == prepared["workspace_id"]
+        raise DeliveryError("Connection failed", retryable=True)
+
+    assert await _deliver(_NOW, sender) is not None
+    state = await _state(prepared["event_id"])
+    assert state["processed_at"] is None
+    assert len(state["notifications"]) == 1
+    note = state["notifications"][0]
+    assert note["status"] == "pending"
+    assert note["attempt_count"] == 1
+    assert note["last_error"] == "Connection failed"
+    assert note["next_attempt_at"] == _NOW + timedelta(minutes=1)
+    assert note["sent_at"] is None
+    assert note["workspace_id"] == prepared["workspace_id"]
+    assert note["attempts"] == [
+        {
+            "number": 1,
+            "status": "failed",
+            "error": "Connection failed",
+            "workspace_id": prepared["workspace_id"],
+        }
+    ]
+
+
+async def test_deliver_before_next_attempt_does_not_send() -> None:
+    prepared = await _down(
+        "not-yet@example.com",
+        channels=[("slack", _slack_config(), True)],
+    )
+    await _enqueue(_NOW)
+    await _deliver(_NOW, _connection_error)
+    calls = 0
+
+    async def sender(message: AlertMessage, channel: Channel) -> None:
+        nonlocal calls
+        calls += 1
+
+    early = _NOW + timedelta(minutes=1) - timedelta(seconds=1)
+    assert await _deliver(early, sender) is None
+    assert calls == 0
+    state = await _state(prepared["event_id"])
+    assert state["processed_at"] is None
+    assert state["notifications"][0]["status"] == "pending"
+    assert state["notifications"][0]["attempt_count"] == 1
+
+
+async def test_deliver_at_next_attempt_sends_and_closes_the_event() -> None:
+    prepared = await _down(
+        "retry-then-send@example.com",
+        channels=[("slack", _slack_config(), True)],
+    )
+    await _enqueue(_NOW)
+    await _deliver(_NOW, _connection_error)
+    due = _NOW + timedelta(minutes=1)
+    calls = 0
+
+    async def sender(message: AlertMessage, channel: Channel) -> None:
+        nonlocal calls
+        calls += 1
+        assert message.text.startswith("Nightly backup is down.")
+        assert message.text.endswith("UTC")
+
+    assert await _deliver(due, sender) is not None
+    assert calls == 1
+    state = await _state(prepared["event_id"])
+    assert state["processed_at"] == due
+    note = state["notifications"][0]
+    assert note["status"] == "sent"
+    assert note["sent_at"] == due
+    assert note["attempt_count"] == 2
+    assert note["last_error"] is None
+    assert note["next_attempt_at"] is None
+    assert [item["status"] for item in note["attempts"]] == ["failed", "sent"]
+    assert note["attempts"][0]["error"] == "Connection failed"
+    assert note["attempts"][1]["error"] is None
+
+
+async def test_http_400_fails_immediately_and_does_not_retry() -> None:
+    prepared = await _down(
+        "http-400@example.com",
+        channels=[("slack", _slack_config(), True)],
+    )
+    await _enqueue(_NOW)
+    transport = FakeTransport(status_code=400)
+    calls = 0
+
+    async def sender(message: AlertMessage, channel: Channel) -> None:
+        nonlocal calls
+        calls += 1
+        await send(message, channel, transport)
+
+    assert await _deliver(_NOW, sender) is not None
+    state = await _state(prepared["event_id"])
+    assert state["processed_at"] == _NOW
+    note = state["notifications"][0]
+    assert note["status"] == "failed"
+    assert note["attempt_count"] == 1
+    assert note["last_error"] == "HTTP 400"
+    assert note["attempts"] == [
+        {
+            "number": 1,
+            "status": "failed",
+            "error": "HTTP 400",
+            "workspace_id": prepared["workspace_id"],
+        }
+    ]
+    assert "hooks.slack.com" not in note["last_error"]
+    assert await _deliver(_NOW + timedelta(minutes=30), sender) is None
+    assert calls == 1
+    assert len(transport.requests) == 1
+
+
+async def test_fifth_retryable_failure_is_terminal() -> None:
+    prepared = await _down(
+        "five-failures@example.com",
+        channels=[("webhook", _webhook_config(), True)],
+    )
+    await _enqueue(_NOW)
+    moment = _NOW
+    for attempt, minutes in enumerate((1, 2, 4, 8), start=1):
+        assert await _deliver(moment, _connection_error) is not None
+        state = await _state(prepared["event_id"])
+        note = state["notifications"][0]
+        assert note["status"] == "pending"
+        assert note["attempt_count"] == attempt
+        assert note["next_attempt_at"] == moment + timedelta(minutes=minutes)
+        assert state["processed_at"] is None
+        assert len(note["attempts"]) == attempt
+        moment = note["next_attempt_at"]
+
+    assert await _deliver(moment, _connection_error) is not None
+    state = await _state(prepared["event_id"])
+    note = state["notifications"][0]
+    assert note["status"] == "failed"
+    assert note["attempt_count"] == 5
+    assert [item["status"] for item in note["attempts"]] == ["failed"] * 5
+    assert state["processed_at"] == moment
+    assert await _deliver(moment + timedelta(minutes=16), _connection_error) is None
+
+
+async def test_long_errors_are_truncated() -> None:
+    prepared = await _down(
+        "long-error@example.com",
+        channels=[("slack", _slack_config(), True)],
+    )
+    await _enqueue(_NOW)
+
+    async def sender(message: AlertMessage, channel: Channel) -> None:
+        raise DeliveryError("e" * 600, retryable=False)
+
+    await _deliver(_NOW, sender)
+    note = (await _state(prepared["event_id"]))["notifications"][0]
+    assert note["status"] == "failed"
+    assert note["last_error"] == "e" * 500
+    assert note["attempts"][0]["error"] == "e" * 500
+
+
+async def test_two_channels_are_enqueued_once() -> None:
+    prepared = await _down(
+        "two-channels@example.com",
+        channels=[
+            ("slack", _slack_config(), True),
+            ("webhook", _webhook_config(), True),
+        ],
+    )
+    assert await _enqueue(_NOW) == prepared["event_id"]
+    state = await _state(prepared["event_id"])
+    assert state["processed_at"] is None
+    assert len(state["notifications"]) == 2
+    assert {note["channel_id"] for note in state["notifications"]} == {
+        channel["id"] for channel in prepared["channels"]
+    }
+    assert {note["workspace_id"] for note in state["notifications"]} == {prepared["workspace_id"]}
+    assert await _enqueue(_NOW) is None
+    assert len((await _state(prepared["event_id"]))["notifications"]) == 2
+
+    calls = 0
+
+    async def sender(message: AlertMessage, channel: Channel) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise DeliveryError("HTTP 400", retryable=False)
+
+    await _deliver(_NOW, sender)
+    assert (await _state(prepared["event_id"]))["processed_at"] is None
+    await _deliver(_NOW, sender)
+    closed = await _state(prepared["event_id"])
+    assert closed["processed_at"] == _NOW
+    assert calls == 2
+    assert sorted(note["status"] for note in closed["notifications"]) == ["failed", "sent"]
+
+
+async def test_channels_stay_in_their_workspace() -> None:
+    first = await _down(
+        "workspace-a@example.com",
+        name="Alpha",
+        channels=[("slack", _slack_config(), True)],
+    )
+    second = await _down(
+        "workspace-b@example.com",
+        name="Beta",
+        channels=[("webhook", _webhook_config(), True)],
+    )
+    claimed = {await _enqueue(_NOW), await _enqueue(_NOW)}
+    assert claimed == {first["event_id"], second["event_id"]}
+    assert await _enqueue(_NOW) is None
+
+    alpha = await _state(first["event_id"])
+    beta = await _state(second["event_id"])
+    assert len(alpha["notifications"]) == 1
+    assert len(beta["notifications"]) == 1
+    assert alpha["notifications"][0]["workspace_id"] == first["workspace_id"]
+    assert alpha["notifications"][0]["channel_id"] == first["channels"][0]["id"]
+    assert beta["notifications"][0]["workspace_id"] == second["workspace_id"]
+    assert beta["notifications"][0]["channel_id"] == second["channels"][0]["id"]
+    assert first["workspace_id"] != second["workspace_id"]
+
+
+async def test_disabled_or_missing_channels_process_the_event() -> None:
+    turned_off = await _down(
+        "disabled-later@example.com",
+        channels=[("slack", _slack_config(), True)],
+    )
+    await _enqueue(_NOW)
+    async with session_factory() as session:
+        channel = await session.get(Channel, turned_off["channels"][0]["id"])
+        assert channel is not None
+        channel.enabled = False
+        await session.commit()
+    calls = 0
+
+    async def sender(message: AlertMessage, channel: Channel) -> None:
+        nonlocal calls
+        calls += 1
+
+    await _deliver(_NOW, sender)
+    assert calls == 0
+    turned_off_state = await _state(turned_off["event_id"])
+    assert turned_off_state["processed_at"] == _NOW
+    note = turned_off_state["notifications"][0]
+    assert note["status"] == "failed"
+    assert note["last_error"] == "Channel is disabled"
+    assert note["attempts"][0]["status"] == "failed"
+
+    mixed = await _down(
+        "mixed-channels@example.com",
+        channels=[
+            ("slack", _slack_config(), True),
+            ("webhook", _webhook_config(), False),
+        ],
+    )
+    await _enqueue(_NOW)
+    mixed_state = await _state(mixed["event_id"])
+    assert mixed_state["processed_at"] is None
+    assert len(mixed_state["notifications"]) == 1
+    assert mixed_state["notifications"][0]["channel_id"] == mixed["channels"][0]["id"]
+
+    disabled = await _down(
+        "disabled-only@example.com",
+        channels=[("slack", _slack_config(), False)],
+    )
+    assert await _enqueue(_NOW) == disabled["event_id"]
+    disabled_state = await _state(disabled["event_id"])
+    assert disabled_state["notifications"] == []
+    assert disabled_state["processed_at"] == _NOW
+
+    empty = await _down("no-channels@example.com")
+    assert await _enqueue(_NOW) == empty["event_id"]
+    empty_state = await _state(empty["event_id"])
+    assert empty_state["notifications"] == []
+    assert empty_state["processed_at"] == _NOW
+
+
+async def test_staying_down_alerts_once_and_recovery_alerts_again() -> None:
+    async with session_factory() as session:
+        created = await signup(session, "Ada", "stay-down@example.com", _PASSWORD)
+        monitor = await create_monitor(
+            session,
+            created.workspace.id,
+            name="Nightly backup",
+            grace_period_seconds=300,
+            project_id=None,
+            tags=[],
+            schedule=_INTERVAL,
+            now=_NOW,
+        )
+        await mark_monitor_down(session, monitor, _NOW)
+        await mark_monitor_down(session, monitor, _LATER)
+        channel = Channel(
+            workspace_id=created.workspace.id,
+            name="Slack",
+            type="slack",
+            config=_slack_config(),
+            enabled=True,
+        )
+        session.add(channel)
+        await session.commit()
+        monitor_id = monitor.id
+        workspace_id = created.workspace.id
+
+    async with session_factory() as session:
+        rows = (
+            await session.scalars(
+                select(Event)
+                .where(Event.monitor_id == monitor_id)
+                .order_by(Event.created_at, Event.id)
+            )
+        ).all()
+        down_rows = [
+            {"id": row.id, "type": row.type, "processed_at": row.processed_at, "workspace_id": row.workspace_id}
+            for row in rows
+        ]
+    assert [row["type"] for row in down_rows] == ["monitor.down"]
+    assert down_rows[0]["processed_at"] is None
+    assert down_rows[0]["workspace_id"] == workspace_id
+    down_event_id = down_rows[0]["id"]
+
+    assert await _enqueue(_LATER) == down_event_id
+    assert await _enqueue(_LATER) is None
+    down_state = await _state(down_event_id)
+    assert len(down_state["notifications"]) == 1
+    assert down_state["notifications"][0]["workspace_id"] == workspace_id
+
+    async with session_factory() as session:
+        stored = await session.get(Monitor, monitor_id)
+        assert stored is not None
+        await mark_succeeded(session, stored, _LATER)
+        await session.commit()
+
+    async with session_factory() as session:
+        rows = (
+            await session.scalars(
+                select(Event)
+                .where(Event.monitor_id == monitor_id)
+                .order_by(Event.created_at, Event.id)
+            )
+        ).all()
+        stored_events = [
+            {"id": row.id, "type": row.type, "processed_at": row.processed_at, "workspace_id": row.workspace_id}
+            for row in rows
+        ]
+    assert [row["type"] for row in stored_events] == ["monitor.down", "monitor.recovered"]
+    recovered = stored_events[1]
+    assert recovered["processed_at"] is None
+    assert recovered["workspace_id"] == workspace_id
+
+    assert await _enqueue(_LATER) == recovered["id"]
+    assert await _enqueue(_LATER) is None
+    recovered_state = await _state(recovered["id"])
+    assert len(recovered_state["notifications"]) == 1
+    assert recovered_state["notifications"][0]["id"] != down_state["notifications"][0]["id"]
+    assert (
+        recovered_state["notifications"][0]["channel_id"]
+        == down_state["notifications"][0]["channel_id"]
+    )
+    assert recovered_state["notifications"][0]["workspace_id"] == workspace_id
+    async with session_factory() as session:
+        count = await session.scalar(select(func.count()).select_from(Notification))
+    assert int(count or 0) == 2
+
+
+async def test_pause_resume_and_ping_are_not_enqueued() -> None:
+    async with session_factory() as session:
+        created = await signup(session, "Ada", "ignore-events@example.com", _PASSWORD)
+        monitor = await create_monitor(
+            session,
+            created.workspace.id,
+            name="Nightly backup",
+            grace_period_seconds=300,
+            project_id=None,
+            tags=[],
+            schedule=_INTERVAL,
+            now=_NOW,
+        )
+        await mark_succeeded(session, monitor, _NOW)
+        await mark_paused(session, monitor, _NOW)
+        await mark_resumed(session, monitor, _LATER)
+        events = (
+            await session.scalars(select(Event).where(Event.monitor_id == monitor.id))
+        ).all()
+        assert {event.type for event in events} == {
+            "ping.received",
+            "monitor.paused",
+            "monitor.resumed",
+        }
+        for event in events:
+            event.processed_at = None
+        session.add(
+            Channel(
+                workspace_id=created.workspace.id,
+                name="Slack",
+                type="slack",
+                config=_slack_config(),
+                enabled=True,
+            )
+        )
+        await session.commit()
+
+    assert await _enqueue(_LATER) is None
+    async with session_factory() as session:
+        count = await session.scalar(select(func.count()).select_from(Notification))
+    assert int(count or 0) == 0

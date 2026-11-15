@@ -1,0 +1,280 @@
+"""Claim one alert event, or deliver one due notification.
+
+Flushes and does not commit. The forwarder owns the transaction. Network
+errors that are ``DeliveryError`` are recorded here. Any other exception
+propagates so the caller can roll back.
+"""
+
+import uuid
+from collections.abc import Awaitable, Callable
+from datetime import datetime, timedelta
+
+from sqlalchemy import or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from alertify.db.models.delivery import Channel, Event, Notification, NotificationAttempt
+from alertify.db.models.enums import EventType, NotificationAttemptStatus, NotificationStatus
+from alertify.db.models.monitoring import Monitor
+from alertify.notifications.errors import DeliveryError
+from alertify.notifications.message import AlertMessage
+
+Sender = Callable[[AlertMessage, Channel], Awaitable[None]]
+
+_DELIVERABLE = (EventType.MONITOR_DOWN.value, EventType.MONITOR_RECOVERED.value)
+_ERROR_LIMIT = 500
+_BACKOFF_CAP_SECONDS = 960
+
+
+async def enqueue_one(session: AsyncSession, now: datetime) -> Event | None:
+    """Lock one unprocessed down or recovered event and insert its notifications.
+
+    Enabled channels in that event's workspace each get one pending row.
+    An event with none is marked processed and returned. Returns None when
+    nothing is waiting. Does not select an event that already has notifications.
+    """
+    moment = _require_aware(now)
+    already_queued = (
+        select(Notification.id)
+        .where(Notification.event_id == Event.id)
+        .correlate(Event)
+        .exists()
+    )
+    event = await session.scalar(
+        select(Event)
+        .where(
+            Event.type.in_(_DELIVERABLE),
+            Event.processed_at.is_(None),
+            ~already_queued,
+        )
+        .order_by(Event.created_at, Event.id)
+        .limit(1)
+        .with_for_update(skip_locked=True)
+        .execution_options(populate_existing=True)
+    )
+    if event is None:
+        return None
+    channels = (
+        await session.scalars(
+            select(Channel)
+            .where(
+                Channel.workspace_id == event.workspace_id,
+                Channel.enabled.is_(True),
+            )
+            .order_by(Channel.created_at, Channel.id)
+        )
+    ).all()
+    if not channels:
+        event.processed_at = moment
+        await session.flush()
+        return event
+    for channel in channels:
+        session.add(
+            Notification(
+                workspace_id=event.workspace_id,
+                event_id=event.id,
+                channel_id=channel.id,
+                status=NotificationStatus.PENDING.value,
+                attempt_count=0,
+                next_attempt_at=None,
+            )
+        )
+    await session.flush()
+    return event
+
+
+async def deliver_one(
+    session: AsyncSession,
+    now: datetime,
+    *,
+    sender: Sender,
+    max_attempts: int = 5,
+) -> Notification | None:
+    """Lock one due pending notification, send it, and record the attempt.
+
+    The pending row must already be committed by the caller. This function
+    still runs inside the caller's transaction: it flushes and does not commit.
+    A ``DeliveryError`` is stored on the row and returned. Any other exception
+    propagates with the row left unchanged.
+    """
+    moment = _require_aware(now)
+    notification = await session.scalar(
+        select(Notification)
+        .where(
+            Notification.status == NotificationStatus.PENDING.value,
+            or_(
+                Notification.next_attempt_at.is_(None),
+                Notification.next_attempt_at <= moment,
+            ),
+        )
+        .order_by(
+            Notification.next_attempt_at.asc().nulls_first(),
+            Notification.created_at,
+            Notification.id,
+        )
+        .limit(1)
+        .with_for_update(skip_locked=True)
+        .execution_options(populate_existing=True)
+    )
+    if notification is None:
+        return None
+
+    channel = await _scoped(session, Channel, notification.channel_id, notification.workspace_id)
+    event = await _scoped(session, Event, notification.event_id, notification.workspace_id)
+    monitor = None
+    if event is not None:
+        monitor = await _scoped(session, Monitor, event.monitor_id, notification.workspace_id)
+    if channel is None:
+        await _record_failure(
+            session,
+            notification,
+            event,
+            moment,
+            DeliveryError("Channel is missing", retryable=False),
+            max_attempts,
+        )
+        return notification
+    if not channel.enabled:
+        await _record_failure(
+            session,
+            notification,
+            event,
+            moment,
+            DeliveryError("Channel is disabled", retryable=False),
+            max_attempts,
+        )
+        return notification
+    if event is None or monitor is None:
+        await _record_failure(
+            session,
+            notification,
+            event,
+            moment,
+            DeliveryError("Alert target is missing", retryable=False),
+            max_attempts,
+        )
+        return notification
+
+    message = AlertMessage(
+        monitor_name=monitor.name,
+        event_type=event.type,
+        occurred_at=event.created_at,
+        monitor_id=monitor.id,
+        workspace_id=notification.workspace_id,
+    )
+    try:
+        await sender(message, channel)
+    except DeliveryError as exc:
+        await _record_failure(session, notification, event, moment, exc, max_attempts)
+        return notification
+
+    notification.status = NotificationStatus.SENT.value
+    notification.sent_at = moment
+    notification.attempt_count += 1
+    notification.last_error = None
+    notification.next_attempt_at = None
+    _add_attempt(
+        session,
+        notification,
+        status=NotificationAttemptStatus.SENT.value,
+        error=None,
+    )
+    await _close_if_finished(session, event, moment)
+    return notification
+
+
+async def _record_failure(
+    session: AsyncSession,
+    notification: Notification,
+    event: Event | None,
+    now: datetime,
+    exc: DeliveryError,
+    max_attempts: int,
+) -> None:
+    notification.attempt_count += 1
+    error = _truncate(str(exc))
+    notification.last_error = error
+    terminal = (not exc.retryable) or notification.attempt_count >= max_attempts
+    if terminal:
+        notification.status = NotificationStatus.FAILED.value
+    else:
+        notification.status = NotificationStatus.PENDING.value
+        notification.next_attempt_at = now + timedelta(seconds=_delay_seconds(notification.attempt_count))
+    _add_attempt(
+        session,
+        notification,
+        status=NotificationAttemptStatus.FAILED.value,
+        error=error,
+    )
+    if terminal and event is not None:
+        await _close_if_finished(session, event, now)
+        return
+    await session.flush()
+
+
+async def _close_if_finished(session: AsyncSession, event: Event, now: datetime) -> None:
+    """Mark the event processed when every notification is sent or failed."""
+    await session.flush()
+    pending = await session.scalar(
+        select(Notification.id)
+        .where(
+            Notification.event_id == event.id,
+            Notification.workspace_id == event.workspace_id,
+            Notification.status == NotificationStatus.PENDING.value,
+        )
+        .limit(1)
+    )
+    if pending is None:
+        event.processed_at = now
+        await session.flush()
+
+
+def _add_attempt(
+    session: AsyncSession,
+    notification: Notification,
+    *,
+    status: str,
+    error: str | None,
+) -> None:
+    session.add(
+        NotificationAttempt(
+            workspace_id=notification.workspace_id,
+            notification_id=notification.id,
+            attempt_number=notification.attempt_count,
+            status=status,
+            error=error,
+        )
+    )
+
+
+async def _scoped(
+    session: AsyncSession,
+    model: type[Channel] | type[Event] | type[Monitor],
+    row_id: uuid.UUID,
+    workspace_id: uuid.UUID,
+) -> Channel | Event | Monitor | None:
+    return await session.scalar(
+        select(model).where(
+            model.id == row_id,
+            model.workspace_id == workspace_id,
+        )
+    )
+
+
+def _delay_seconds(attempt: int) -> int:
+    """Backoff for the attempt that just finished. Attempt 1 waits one minute."""
+    shift = max(attempt - 1, 0)
+    if shift >= 4:
+        return _BACKOFF_CAP_SECONDS
+    return 60 * (2 ** shift)
+
+
+def _truncate(message: str) -> str:
+    if len(message) <= _ERROR_LIMIT:
+        return message
+    return message[:_ERROR_LIMIT]
+
+
+def _require_aware(now: datetime) -> datetime:
+    if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("now must be timezone-aware")
+    return now
