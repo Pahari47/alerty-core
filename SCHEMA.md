@@ -30,6 +30,8 @@ erDiagram
     workspaces ||--o{ notifications : workspace_id
     events ||--o{ notifications : event_id
     channels ||--o{ notifications : channel_id
+    workspaces ||--o{ notification_attempts : workspace_id
+    notifications ||--o{ notification_attempts : notification_id
 
     workspaces {
         uuid id PK
@@ -139,6 +141,17 @@ erDiagram
         int attempt_count
         text last_error "nullable"
         timestamptz sent_at "nullable"
+        timestamptz next_attempt_at "nullable"
+        timestamptz created_at
+        timestamptz updated_at
+    }
+    notification_attempts {
+        uuid id PK
+        uuid workspace_id FK
+        uuid notification_id FK
+        int attempt_number
+        string status
+        text error "nullable"
         timestamptz created_at
         timestamptz updated_at
     }
@@ -182,4 +195,9 @@ erDiagram
 | notifications | `pk_notifications` | id | primary key |
 | notifications | `uq_notifications_event_id_channel_id` | event_id, channel_id | unique |
 | notifications | `ix_notifications_channel_id` | channel_id |  |
+| notifications | `ix_notifications_due` | next_attempt_at | partial: status = 'pending' |
 | notifications | `ix_notifications_workspace_id` | workspace_id |  |
+| notification_attempts | `pk_notification_attempts` | id | primary key |
+| notification_attempts | `uq_notification_attempts_notification_id_attempt_number` | notification_id, attempt_number | unique |
+| notification_attempts | `ix_notification_attempts_notification_id` | notification_id |  |
+| notification_attempts | `ix_notification_attempts_workspace_id` | workspace_id |  |

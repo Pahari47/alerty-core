@@ -36,6 +36,7 @@ class ChannelType(StrEnum):
     EMAIL = "email"
     SLACK = "slack"
     TELEGRAM = "telegram"
+    WEBHOOK = "webhook"
 
 
 class EventType(StrEnum):
@@ -48,6 +49,11 @@ class EventType(StrEnum):
 
 class NotificationStatus(StrEnum):
     PENDING = "pending"
+    SENT = "sent"
+    FAILED = "failed"
+
+
+class NotificationAttemptStatus(StrEnum):
     SENT = "sent"
     FAILED = "failed"
 

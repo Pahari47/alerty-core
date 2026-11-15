@@ -26,6 +26,7 @@ _TABLE_ORDER = (
     "channels",
     "events",
     "notifications",
+    "notification_attempts",
 )
 
 

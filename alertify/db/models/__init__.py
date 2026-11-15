@@ -1,12 +1,13 @@
 """All tables. Importing this package registers them on ``Base.metadata``."""
 
-from alertify.db.models.delivery import Channel, Event, Notification
+from alertify.db.models.delivery import Channel, Event, Notification, NotificationAttempt
 from alertify.db.models.enums import (
     ChannelType,
     CheckType,
     EventType,
     MemberRole,
     MonitorStatus,
+    NotificationAttemptStatus,
     NotificationStatus,
     PingKind,
     ScheduleType,
@@ -26,6 +27,8 @@ __all__ = [
     "Monitor",
     "MonitorStatus",
     "Notification",
+    "NotificationAttempt",
+    "NotificationAttemptStatus",
     "NotificationStatus",
     "Ping",
     "PingKind",

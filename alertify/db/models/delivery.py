@@ -30,6 +30,7 @@ from alertify.db.base import (
 from alertify.db.models.enums import (
     ChannelType,
     EventType,
+    NotificationAttemptStatus,
     NotificationStatus,
     not_blank,
     sql_string,
@@ -120,6 +121,11 @@ class Notification(Base):
         ),
         values_in("status", NotificationStatus, "status"),
         CheckConstraint("attempt_count >= 0", name="attempt_count_non_negative"),
+        Index(
+            "ix_notifications_due",
+            "next_attempt_at",
+            postgresql_where=text("status = 'pending'"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = uuid_pk()
@@ -147,5 +153,38 @@ class Notification(Base):
     )
     last_error: Mapped[str | None] = mapped_column(Text)
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    next_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        comment="A pending row is due when this is null or no later than now.",
+    )
+    created_at: Mapped[datetime] = created_at_column()
+    updated_at: Mapped[datetime] = updated_at_column()
+
+
+class NotificationAttempt(Base):
+    """One finished try to deliver a notification. There is no started row."""
+
+    __tablename__ = "notification_attempts"
+    __table_args__ = (
+        UniqueConstraint(
+            "notification_id",
+            "attempt_number",
+            name="uq_notification_attempts_notification_id_attempt_number",
+        ),
+        values_in("status", NotificationAttemptStatus, "status"),
+        CheckConstraint("attempt_number >= 1", name="attempt_number_at_least_one"),
+    )
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    workspace_id: Mapped[uuid.UUID] = workspace_fk()
+    notification_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("notifications.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    attempt_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    error: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = created_at_column()
     updated_at: Mapped[datetime] = updated_at_column()
