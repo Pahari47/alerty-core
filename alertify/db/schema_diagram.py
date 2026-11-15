@@ -15,6 +15,7 @@ from alertify.db.base import Base
 _SCHEMA_PATH = Path(__file__).resolve().parents[2] / "SCHEMA.md"
 
 _TABLE_ORDER = (
+    "plans",
     "workspaces",
     "users",
     "workspace_members",

@@ -13,6 +13,7 @@ A nullable foreign key is drawn with an open end on the parent.
 
 ```mermaid
 erDiagram
+    plans ||--o{ workspaces : plan_id
     workspaces ||--o{ workspace_members : workspace_id
     users ||--o{ workspace_members : user_id
     workspaces ||--o{ api_keys : workspace_id
@@ -33,8 +34,21 @@ erDiagram
     workspaces ||--o{ notification_attempts : workspace_id
     notifications ||--o{ notification_attempts : notification_id
 
+    plans {
+        uuid id PK
+        string code UK
+        string name
+        bool is_default
+        int max_monitors
+        int min_interval_seconds
+        int history_retention_days
+        array allowed_channels
+        timestamptz created_at
+        timestamptz updated_at
+    }
     workspaces {
         uuid id PK
+        uuid plan_id FK
         string name
         timestamptz created_at
         timestamptz updated_at
@@ -161,7 +175,11 @@ erDiagram
 
 | Table | Name | Columns | Notes |
 |---|---|---|---|
+| plans | `pk_plans` | id | primary key |
+| plans | `uq_plans_code` | code | unique |
+| plans | `uq_plans_one_default` | is_default | unique, partial: is_default |
 | workspaces | `pk_workspaces` | id | primary key |
+| workspaces | `ix_workspaces_plan_id` | plan_id |  |
 | users | `pk_users` | id | primary key |
 | users | `uq_users_email` | email | unique |
 | users | `uq_users_google_sub` | google_sub | unique |

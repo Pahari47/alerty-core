@@ -19,6 +19,7 @@ from alertify.channels import (
     update_channel,
 )
 from alertify.notifications.errors import DeliveryError
+from alertify.plans import PlanLimit
 from services.api.channel_schemas import (
     ChannelCreateRequest,
     ChannelResponse,
@@ -29,7 +30,7 @@ from services.api.deps import get_session, get_workspace_context
 
 router = APIRouter(prefix="/v1/channels", tags=["channels"])
 
-_DOMAIN_ERRORS = (InvalidChannel, ChannelNotFound)
+_DOMAIN_ERRORS = (InvalidChannel, ChannelNotFound, PlanLimit)
 
 
 def get_test_sender() -> ChannelSender:
@@ -135,7 +136,7 @@ def _updates(body: ChannelUpdateRequest) -> dict[str, object]:
 
 
 def _raise_domain(exc: Exception) -> NoReturn:
-    if isinstance(exc, InvalidChannel):
+    if isinstance(exc, (InvalidChannel, PlanLimit)):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if isinstance(exc, ChannelNotFound):
         raise HTTPException(status_code=404, detail=str(exc)) from exc

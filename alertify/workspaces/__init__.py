@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from alertify.db.models.enums import MemberRole
 from alertify.db.models.identity import User, Workspace, WorkspaceMember
+from alertify.plans import default_plan_id
 
 _WORKSPACE_SUFFIX = "'s workspace"
 _WORKSPACE_NAME_MAX = 200
@@ -30,9 +31,18 @@ async def create_owner_workspace(
     session: AsyncSession,
     user: User,
 ) -> tuple[Workspace, WorkspaceMember]:
-    """Create a workspace and an owner membership for ``user`` in one flush."""
+    """Create a workspace on the default plan and an owner membership.
+
+    Fails when no default plan exists, instead of inserting a workspace
+    without a plan.
+    """
+    plan_id = await default_plan_id(session)
     workspace_id = uuid.uuid4()
-    workspace = Workspace(id=workspace_id, name=workspace_name_for(user.name))
+    workspace = Workspace(
+        id=workspace_id,
+        name=workspace_name_for(user.name),
+        plan_id=plan_id,
+    )
     membership = WorkspaceMember(
         id=uuid.uuid4(),
         workspace_id=workspace_id,

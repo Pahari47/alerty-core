@@ -24,6 +24,7 @@ from alertify.monitors import (
     update_monitor,
 )
 from alertify.pings import list_pings
+from alertify.plans import PlanLimit
 from services.api.deps import get_session, get_workspace_context
 from services.api.monitor_schemas import (
     IncidentResponse,
@@ -44,6 +45,7 @@ _DOMAIN_ERRORS = (
     ProjectNotFound,
     MonitorNotFound,
     MonitorConflict,
+    PlanLimit,
 )
 
 
@@ -96,8 +98,9 @@ async def list_pings_route(
     context: AuthContext = Depends(get_workspace_context),
     session: AsyncSession = Depends(get_session),
 ) -> list[PingResponse]:
+    now = datetime.now(timezone.utc)
     try:
-        pings = await list_pings(session, context.workspace.id, monitor_id)
+        pings = await list_pings(session, context.workspace.id, monitor_id, now)
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
     return [to_ping_response(ping) for ping in pings]
@@ -223,7 +226,7 @@ def _updates(body: MonitorUpdateRequest) -> dict[str, object]:
 
 
 def _raise_domain(exc: Exception) -> NoReturn:
-    if isinstance(exc, (ScheduleError, InvalidMonitor)):
+    if isinstance(exc, (ScheduleError, InvalidMonitor, PlanLimit)):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if isinstance(exc, ProjectNotFound):
         raise HTTPException(status_code=404, detail=str(exc)) from exc

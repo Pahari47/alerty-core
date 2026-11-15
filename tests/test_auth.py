@@ -19,6 +19,7 @@ from alertify.auth.tokens import issue_token
 from alertify.config import settings
 from alertify.db.models.enums import MemberRole
 from alertify.db.models.identity import User, Workspace, WorkspaceMember
+from alertify.db.models.plan import Plan
 from alertify.db.session import session_factory
 from alertify.workspaces import workspace_name_for
 from services.api.deps import get_google_verifier
@@ -491,7 +492,11 @@ async def test_load_prefers_owner_then_oldest_membership() -> None:
         created = await signup(session, "Ada", "ada@example.com", _PASSWORD)
         older = datetime.now(timezone.utc) - timedelta(days=2)
         member_workspace_id = uuid.uuid4()
-        session.add(Workspace(id=member_workspace_id, name="Older member workspace"))
+        plan_id = await session.scalar(select(Plan.id).where(Plan.is_default.is_(True)))
+        assert plan_id is not None
+        session.add(
+            Workspace(id=member_workspace_id, name="Older member workspace", plan_id=plan_id)
+        )
         session.add(
             WorkspaceMember(
                 workspace_id=member_workspace_id,
@@ -507,7 +512,7 @@ async def test_load_prefers_owner_then_oldest_membership() -> None:
         assert preferred.workspace.id == created.workspace.id
 
         older_owner_id = uuid.uuid4()
-        session.add(Workspace(id=older_owner_id, name="Older owner workspace"))
+        session.add(Workspace(id=older_owner_id, name="Older owner workspace", plan_id=plan_id))
         session.add(
             WorkspaceMember(
                 workspace_id=older_owner_id,

@@ -17,6 +17,7 @@ _MAX_GRACE_SECONDS = 604_800
 _SECONDS_PER_MINUTE = 60
 _SECONDS_PER_HOUR = 3600
 _CRON_FIELD_COUNT = 5
+_CRON_GAP_RUNS = 8
 
 _INTERVAL_KEYS = {"type", "every", "unit"}
 _CRON_KEYS = {"type", "expression", "timezone"}
@@ -94,6 +95,38 @@ def next_deadline(
     # Add grace after converting to UTC. datetime + timedelta edits the wall
     # clock, which would skip or repeat time across a DST transition.
     return match.astimezone(timezone.utc) + timedelta(seconds=grace)
+
+
+def smallest_cron_gap(schedule: CronSchedule, now: datetime) -> timedelta:
+    """Return the smallest elapsed gap between the next eight runs.
+
+    Gaps are real UTC durations, so a daylight-saving jump is the time that
+    actually passes. The caller compares the gap with the plan minimum.
+    """
+    aware_now = _require_aware(now, "now")
+    if not isinstance(schedule, CronSchedule):
+        raise ScheduleError("Schedule must be a cron expression.")
+    zone = _zone_for(schedule.timezone)
+    local_now = aware_now.astimezone(zone)
+    try:
+        iterator = croniter(schedule.expression, local_now)
+    except Exception as exc:
+        raise ScheduleError("Cron expression is invalid.") from exc
+    instants: list[datetime] = []
+    for _ in range(_CRON_GAP_RUNS):
+        try:
+            match = iterator.get_next(datetime)
+        except Exception as exc:
+            raise ScheduleError("Cron expression is invalid.") from exc
+        if match.tzinfo is None or match.utcoffset() is None:
+            match = match.replace(tzinfo=zone)
+        # Copy into UTC before the next iteration. croniter may reuse
+        # the datetime it returns.
+        instants.append(match.astimezone(timezone.utc))
+    gaps = [instants[index + 1] - instants[index] for index in range(len(instants) - 1)]
+    if not gaps:
+        raise ScheduleError("Cron expression is invalid.")
+    return min(gaps)
 
 
 def interval_deadline(interval_seconds: int, origin: datetime, grace_seconds: int) -> datetime:

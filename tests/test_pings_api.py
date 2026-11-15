@@ -74,7 +74,8 @@ async def test_lists_newest_pings_and_caps_at_50(client: AsyncClient) -> None:
     assert empty.status_code == 200
     assert empty.json() == []
 
-    base = datetime(2026, 5, 1, tzinfo=UTC)
+    # Inside the default retention window. The list omits older rows.
+    base = datetime.now(UTC) - timedelta(seconds=50)
     entries = [(_KINDS[index % 3], base + timedelta(seconds=index)) for index in range(51)]
     await _record(token, entries)
 
@@ -108,7 +109,7 @@ async def test_other_workspace_monitor_pings_are_not_found(client: AsyncClient) 
         assert created.status_code == 201
         await _record(
             str(created.json()["ping_token"]),
-            [(PingKind.FAIL, datetime(2026, 5, 2, tzinfo=UTC))],
+            [(PingKind.FAIL, datetime.now(UTC))],
         )
         monitor_id = created.json()["id"]
         response = await client.get(f"/v1/monitors/{monitor_id}/pings")

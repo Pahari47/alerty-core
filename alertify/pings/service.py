@@ -14,6 +14,7 @@ from alertify.db.models.monitoring import Monitor, Ping
 from alertify.monitors.service import get_monitor
 from alertify.monitors.status import mark_failed, mark_started, mark_succeeded
 from alertify.pings.errors import PingNotFound
+from alertify.plans import PingHistory, enforce_plan
 
 _LATEST = 50
 
@@ -52,17 +53,24 @@ async def list_pings(
     session: AsyncSession,
     workspace_id: uuid.UUID,
     monitor_id: uuid.UUID,
+    now: datetime,
 ) -> list[Ping]:
-    """Return the latest 50 pings for this monitor, newest first.
+    """Return the latest 50 pings inside the plan window, newest first.
 
-    A monitor outside the workspace raises the same error as a missing id.
+    ``received_at`` older than the cutoff is omitted. The row stays in the
+    table. A monitor outside the workspace raises the same error as a missing id.
     """
+    moment = _require_aware(now)
     await get_monitor(session, workspace_id, monitor_id)
+    cutoff = await enforce_plan(session, workspace_id, PingHistory(moment))
+    if not isinstance(cutoff, datetime):
+        raise RuntimeError("Ping history did not return a cutoff.")
     statement = (
         select(Ping)
         .where(
             Ping.workspace_id == workspace_id,
             Ping.monitor_id == monitor_id,
+            Ping.received_at >= cutoff,
         )
         .order_by(Ping.received_at.desc(), Ping.id.desc())
         .limit(_LATEST)

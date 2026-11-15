@@ -17,6 +17,7 @@ from alertify.db.models.enums import ChannelType
 from alertify.notifications.channels import email, slack, telegram, webhook
 from alertify.notifications.errors import DeliveryError
 from alertify.notifications.transport import Transport, default_transport
+from alertify.plans import ChannelAllowance, enforce_plan
 
 _NAME_MAX = 200
 _TEST_TEXT = "Alertify test alert."
@@ -69,10 +70,14 @@ async def create_channel(
     config: object,
     enabled: bool = True,
 ) -> Channel:
-    """Insert a channel. ``enabled`` defaults to true. Type cannot be changed later."""
+    """Insert a channel. ``enabled`` defaults to true. Type cannot be changed later.
+
+    The workspace plan must allow ``type``. Updates and sends do not recheck it.
+    """
     cleaned_name = _require_name(name)
     cleaned_type, stored = _require_config(type, config)
     cleaned_enabled = _require_enabled(enabled)
+    await enforce_plan(session, workspace_id, ChannelAllowance(cleaned_type))
     channel = Channel(
         workspace_id=workspace_id,
         name=cleaned_name,

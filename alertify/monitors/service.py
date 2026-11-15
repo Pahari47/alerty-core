@@ -25,6 +25,7 @@ from alertify.monitors.schedule import (
     validate_grace,
 )
 from alertify.monitors.status import begin, mark_paused, mark_resumed
+from alertify.plans import MonitorCapacity, ScheduleAllowance, enforce_plan
 
 _NAME_MAX = 200
 _TAG_MAX = 32
@@ -52,13 +53,19 @@ async def create_monitor(
     schedule: object,
     now: datetime,
 ) -> Monitor:
-    """Insert a heartbeat monitor. An interval waits for the first ping."""
+    """Insert a heartbeat monitor. An interval waits for the first ping.
+
+    The workspace plan is checked for capacity, then for the schedule.
+    """
     cleaned_name = _require_name(name)
     cleaned_tags = _normalize_tags(tags)
     grace = validate_grace(grace_period_seconds)
     parsed = parse_schedule(schedule)
     if project_id is not None:
         await _require_project(session, workspace_id, project_id)
+
+    await enforce_plan(session, workspace_id, MonitorCapacity())
+    await enforce_plan(session, workspace_id, ScheduleAllowance(parsed, now))
 
     monitor = Monitor(
         workspace_id=workspace_id,
@@ -134,6 +141,7 @@ async def update_monitor(
 
     ``project_id=None`` clears the project. Status is left unchanged. A paused
     monitor keeps ``next_expected_at`` null when its schedule or grace changes.
+    A schedule is checked against the plan only when the stored schedule changes.
     """
     monitor = await get_monitor(session, workspace_id, monitor_id)
     new_name = _UNSET if isinstance(name, _UnsetType) else _require_name(name)
@@ -146,6 +154,10 @@ async def update_monitor(
     new_schedule = _UNSET if schedule is _UNSET else parse_schedule(schedule)
     if not isinstance(project_id, _UnsetType) and project_id is not None:
         await _require_project(session, workspace_id, project_id)
+    if isinstance(new_schedule, (IntervalSchedule, CronSchedule)) and not _same_schedule(
+        monitor, new_schedule
+    ):
+        await enforce_plan(session, workspace_id, ScheduleAllowance(new_schedule, now))
 
     if isinstance(new_name, str):
         monitor.name = new_name
@@ -243,6 +255,20 @@ def _normalize_tag(value: object) -> str:
             "Tag must be 1 to 32 characters: lowercase letters, digits, and single hyphens."
         )
     return tag
+
+
+def _same_schedule(monitor: Monitor, schedule: IntervalSchedule | CronSchedule) -> bool:
+    """True when saving ``schedule`` would leave the stored schedule as it is."""
+    if isinstance(schedule, IntervalSchedule):
+        return (
+            monitor.schedule_type == ScheduleType.INTERVAL.value
+            and monitor.interval_seconds == schedule.interval_seconds
+        )
+    return (
+        monitor.schedule_type == ScheduleType.CRON.value
+        and monitor.cron_expression == schedule.expression
+        and monitor.timezone == schedule.timezone
+    )
 
 
 def _apply_schedule(monitor: Monitor, schedule: IntervalSchedule | CronSchedule) -> None:
