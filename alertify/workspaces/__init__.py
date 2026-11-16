@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from alertify.db.models.enums import MemberRole
 from alertify.db.models.identity import User, Workspace, WorkspaceMember
 from alertify.plans import default_plan_id
-from alertify.workspaces.settings import update_report
+from alertify.workspaces.settings import update_reminder, update_report
 
 _WORKSPACE_SUFFIX = "'s workspace"
 _WORKSPACE_NAME_MAX = 200
@@ -58,6 +58,7 @@ async def create_owner_workspace(
 
 __all__ = [
     "create_owner_workspace",
+    "update_reminder",
     "update_report",
     "workspace_name_for",
 ]

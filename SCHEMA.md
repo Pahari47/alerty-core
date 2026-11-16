@@ -59,6 +59,9 @@ erDiagram
         string report
         timestamptz report_enabled_at "nullable"
         string report_sent_period "nullable"
+        string reminder
+        timestamptz reminder_enabled_at "nullable"
+        timestamptz reminder_sent_at "nullable"
         timestamptz created_at
         timestamptz updated_at
     }

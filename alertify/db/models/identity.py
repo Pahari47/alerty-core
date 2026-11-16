@@ -16,6 +16,7 @@ from alertify.db.base import (
 )
 from alertify.db.models.enums import (
     MemberRole,
+    ReminderCadence,
     ReportCadence,
     not_blank,
     null_or_not_blank,
@@ -29,6 +30,7 @@ class Workspace(Base):
     __table_args__ = (
         not_blank("name", "name_not_blank"),
         values_in("report", ReportCadence, "report"),
+        values_in("reminder", ReminderCadence, "reminder"),
     )
 
     id: Mapped[uuid.UUID] = uuid_pk()
@@ -55,6 +57,23 @@ class Workspace(Base):
         String(32),
         nullable=True,
         comment="Period key of the last report email that was sent.",
+    )
+    reminder: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default=ReminderCadence.OFF.value,
+        server_default=sql_string(ReminderCadence.OFF.value),
+        comment="Down reminder cadence: off, hourly, or daily.",
+    )
+    reminder_enabled_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment="Set when the reminder changes to hourly or daily.",
+    )
+    reminder_sent_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment="When the last down reminder email was sent.",
     )
     created_at: Mapped[datetime] = created_at_column()
     updated_at: Mapped[datetime] = updated_at_column()

@@ -12,6 +12,7 @@ from alertify.db.models.enums import (
     NotificationAttemptStatus,
     NotificationStatus,
     PingKind,
+    ReminderCadence,
     ReportCadence,
     ScheduleType,
 )
@@ -40,6 +41,7 @@ __all__ = [
     "PingKind",
     "Plan",
     "Project",
+    "ReminderCadence",
     "ReportCadence",
     "ScheduleType",
     "User",

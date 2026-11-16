@@ -1,4 +1,4 @@
-"""Workspace report cadence. Flushes and does not commit."""
+"""Workspace report and down-reminder cadence. Flushes and does not commit."""
 
 import uuid
 from datetime import datetime, timezone
@@ -6,10 +6,11 @@ from datetime import datetime, timezone
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from alertify.db.models.enums import ReportCadence
+from alertify.db.models.enums import ReminderCadence, ReportCadence
 from alertify.db.models.identity import Workspace
 
 _CADENCES = {cadence.value for cadence in ReportCadence}
+_REMINDERS = {cadence.value for cadence in ReminderCadence}
 
 
 async def update_report(
@@ -42,6 +43,40 @@ async def update_report(
     workspace.report = report
     if report != ReportCadence.OFF.value:
         workspace.report_enabled_at = moment
+    await session.flush()
+    return workspace
+
+
+async def update_reminder(
+    session: AsyncSession,
+    workspace_id: uuid.UUID,
+    reminder: str,
+    now: datetime,
+) -> Workspace:
+    """Set the down-reminder cadence for this workspace.
+
+    The same value leaves ``reminder_enabled_at`` where it is. Changing to
+    hourly or daily, including a switch between them, sets
+    ``reminder_enabled_at`` to ``now``. Changing to off leaves
+    ``reminder_enabled_at`` and ``reminder_sent_at`` unchanged.
+    """
+    if reminder not in _REMINDERS:
+        raise ValueError("reminder must be off, hourly, or daily")
+    moment = _as_utc(now)
+    workspace = await session.scalar(
+        select(Workspace)
+        .where(Workspace.id == workspace_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if workspace is None:
+        raise LookupError("workspace is missing")
+    if workspace.reminder == reminder:
+        await session.flush()
+        return workspace
+    workspace.reminder = reminder
+    if reminder != ReminderCadence.OFF.value:
+        workspace.reminder_enabled_at = moment
     await session.flush()
     return workspace
 

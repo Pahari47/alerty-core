@@ -306,6 +306,7 @@ async def test_new_workspace_report_is_off_and_only_an_owner_can_change_it(
         "id": str(workspace_id),
         "name": "Ada's workspace",
         "report": "off",
+        "reminder": "off",
     }
     assert await _state(workspace_id) == {
         "report": "off",
@@ -364,7 +365,7 @@ async def test_new_workspace_report_is_off_and_only_an_owner_can_change_it(
 
     denied = await client.patch("/v1/workspace", json={"report": "weekly"})
     assert denied.status_code == 403
-    assert denied.json() == {"detail": "Only an owner can change the workspace report."}
+    assert denied.json() == {"detail": "Only an owner can change the workspace."}
     assert await _state(workspace_id) == {
         "report": "off",
         "report_enabled_at": sentinel,

@@ -16,6 +16,12 @@ class ReportCadence(StrEnum):
     MONTHLY = "monthly"
 
 
+class ReminderCadence(StrEnum):
+    OFF = "off"
+    HOURLY = "hourly"
+    DAILY = "daily"
+
+
 class CheckType(StrEnum):
     HEARTBEAT = "heartbeat"
 
