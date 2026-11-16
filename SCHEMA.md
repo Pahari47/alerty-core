@@ -21,6 +21,9 @@ erDiagram
     workspaces ||--o{ projects : workspace_id
     workspaces ||--o{ monitors : workspace_id
     projects |o--o{ monitors : project_id
+    workspaces ||--o{ monitor_channels : workspace_id
+    monitors ||--o{ monitor_channels : monitor_id
+    channels ||--o{ monitor_channels : channel_id
     workspaces ||--o{ pings : workspace_id
     monitors ||--o{ pings : monitor_id
     workspaces ||--o{ incidents : workspace_id
@@ -102,9 +105,18 @@ erDiagram
         string timezone "nullable"
         int grace_period_seconds
         array tags
+        bool channels_customized
         string ping_token UK
         timestamptz next_expected_at "nullable"
         timestamptz last_ping_at "nullable"
+        timestamptz created_at
+        timestamptz updated_at
+    }
+    monitor_channels {
+        uuid id PK
+        uuid workspace_id FK
+        uuid monitor_id FK
+        uuid channel_id FK
         timestamptz created_at
         timestamptz updated_at
     }
@@ -197,6 +209,10 @@ erDiagram
 | monitors | `ix_monitors_due` | next_expected_at | partial: status IN ('new', 'up') |
 | monitors | `ix_monitors_project_id` | project_id |  |
 | monitors | `ix_monitors_workspace_id` | workspace_id |  |
+| monitor_channels | `pk_monitor_channels` | id | primary key |
+| monitor_channels | `uq_monitor_channels_monitor_id_channel_id` | monitor_id, channel_id | unique |
+| monitor_channels | `ix_monitor_channels_channel_id` | channel_id |  |
+| monitor_channels | `ix_monitor_channels_workspace_id` | workspace_id |  |
 | pings | `pk_pings` | id | primary key |
 | pings | `ix_pings_monitor_id_received_at` | monitor_id, received_at |  |
 | pings | `ix_pings_workspace_id` | workspace_id |  |

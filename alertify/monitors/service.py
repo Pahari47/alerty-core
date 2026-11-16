@@ -74,6 +74,7 @@ async def create_monitor(
         check_type=CheckType.HEARTBEAT.value,
         grace_period_seconds=grace,
         tags=cleaned_tags,
+        channels_customized=False,
         ping_token=secrets.token_urlsafe(32),
     )
     begin(monitor)
@@ -182,7 +183,7 @@ async def delete_monitor(
     workspace_id: uuid.UUID,
     monitor_id: uuid.UUID,
 ) -> None:
-    """Delete the monitor. The database cascades pings, incidents, and events."""
+    """Delete the monitor. Pings, incidents, events, and channel rows cascade."""
     monitor = await get_monitor(session, workspace_id, monitor_id)
     await session.delete(monitor)
     await session.flush()

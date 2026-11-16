@@ -3,7 +3,18 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Integer, String, func, text
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    UniqueConstraint,
+    func,
+    text,
+)
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.dialects.postgresql import UUID as PgUUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -121,6 +132,13 @@ class Monitor(Base):
         nullable=False,
         server_default=text("'{}'"),
     )
+    channels_customized: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+        comment="False means there is no stored channel set.",
+    )
     ping_token: Mapped[str] = mapped_column(
         String(128),
         nullable=False,
@@ -132,6 +150,40 @@ class Monitor(Base):
         comment="Deadline the worker compares to now() when scanning for due monitors.",
     )
     last_ping_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = created_at_column()
+    updated_at: Mapped[datetime] = updated_at_column()
+
+
+class MonitorChannel(Base):
+    """One channel in a monitor's stored set.
+
+    Rows exist only after the set is replaced. Deleting the monitor or the
+    channel deletes these rows. An empty set keeps ``channels_customized``
+    true and has no rows.
+    """
+
+    __tablename__ = "monitor_channels"
+    __table_args__ = (
+        UniqueConstraint(
+            "monitor_id",
+            "channel_id",
+            name="uq_monitor_channels_monitor_id_channel_id",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    workspace_id: Mapped[uuid.UUID] = workspace_fk()
+    monitor_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("monitors.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    channel_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("channels.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
     created_at: Mapped[datetime] = created_at_column()
     updated_at: Mapped[datetime] = updated_at_column()
 

@@ -141,7 +141,7 @@ async def delete_channel(
     workspace_id: uuid.UUID,
     channel_id: uuid.UUID,
 ) -> None:
-    """Delete the channel. Existing notification rows cascade with it."""
+    """Delete the channel. Notification and monitor channel rows cascade with it."""
     channel = await get_channel(session, workspace_id, channel_id)
     await session.delete(channel)
     await session.flush()

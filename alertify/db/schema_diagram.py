@@ -22,6 +22,7 @@ _TABLE_ORDER = (
     "api_keys",
     "projects",
     "monitors",
+    "monitor_channels",
     "pings",
     "incidents",
     "channels",

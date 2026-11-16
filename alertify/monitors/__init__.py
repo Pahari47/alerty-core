@@ -1,5 +1,10 @@
 """Heartbeat monitor rules."""
 
+from alertify.monitors.channels import (
+    channel_ids_by_monitor,
+    list_monitor_channel_ids,
+    replace_monitor_channels,
+)
 from alertify.monitors.errors import (
     InvalidMonitor,
     MonitorConflict,
@@ -35,15 +40,18 @@ __all__ = [
     "ProjectNotFound",
     "ScheduleError",
     "change_monitor_status",
+    "channel_ids_by_monitor",
     "create_monitor",
     "delete_monitor",
     "get_monitor",
     "interval_deadline",
+    "list_monitor_channel_ids",
     "list_monitors",
     "mark_monitor_down",
     "next_deadline",
     "parse_schedule",
     "pause_monitor",
+    "replace_monitor_channels",
     "resume_monitor",
     "update_monitor",
     "validate_grace",
