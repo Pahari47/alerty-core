@@ -151,6 +151,13 @@ class Monitor(Base):
         server_default=text("false"),
         comment="False means there is no stored channel set.",
     )
+    only_post: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+        comment="When true, only POST records a ping. GET and HEAD do not.",
+    )
     ping_token: Mapped[str] = mapped_column(
         String(128),
         nullable=False,

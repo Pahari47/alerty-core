@@ -53,12 +53,14 @@ async def create_monitor(
     tags: list[str],
     schedule: object,
     now: datetime,
+    only_post: bool = False,
 ) -> Monitor:
     """Insert a heartbeat monitor and its badge. An interval waits for the first ping.
 
     The workspace plan is checked for capacity, then for the schedule.
     Each tag gets a badge when that workspace does not have one yet.
-    Status stays new and no event is written.
+    Status stays new and no event is written. ``only_post`` defaults to false,
+    so GET and POST both record until it is turned on.
     """
     cleaned_name = _require_name(name)
     cleaned_tags = _normalize_tags(tags)
@@ -78,6 +80,7 @@ async def create_monitor(
         grace_period_seconds=grace,
         tags=cleaned_tags,
         channels_customized=False,
+        only_post=_require_only_post(only_post),
         ping_token=secrets.token_urlsafe(32),
     )
     begin(monitor)
@@ -144,6 +147,7 @@ async def update_monitor(
     project_id: uuid.UUID | None | _UnsetType = _UNSET,
     tags: list[str] | None | _UnsetType = _UNSET,
     schedule: object | None = _UNSET,
+    only_post: bool | _UnsetType = _UNSET,
 ) -> Monitor:
     """Apply the fields that were sent. Omitted fields stay as they are.
 
@@ -151,9 +155,11 @@ async def update_monitor(
     monitor keeps ``next_expected_at`` null when its schedule or grace changes.
     A schedule is checked against the plan only when the stored schedule changes.
     Saving tags creates a badge for each tag that does not have one yet.
-    Status is not changed and no event is written here.
+    Status is not changed and no event is written here. An omitted
+    ``only_post`` leaves the stored flag as it is.
     """
     monitor = await get_monitor(session, workspace_id, monitor_id)
+    new_only_post = _UNSET if isinstance(only_post, _UnsetType) else _require_only_post(only_post)
     new_name = _UNSET if isinstance(name, _UnsetType) else _require_name(name)
     new_grace = (
         _UNSET
@@ -179,6 +185,8 @@ async def update_monitor(
         _apply_schedule(monitor, new_schedule)
     if isinstance(new_grace, int):
         monitor.grace_period_seconds = new_grace
+    if isinstance(new_only_post, bool):
+        monitor.only_post = new_only_post
     if schedule is not _UNSET or not isinstance(grace_period_seconds, _UnsetType):
         monitor.next_expected_at = _deadline_after_schedule_change(monitor, now)
 
@@ -231,6 +239,12 @@ async def resume_monitor(
     await mark_resumed(session, monitor, now)
     await session.refresh(monitor)
     return monitor
+
+
+def _require_only_post(value: object) -> bool:
+    if type(value) is not bool:
+        raise InvalidMonitor("only_post must be true or false.")
+    return value
 
 
 def _require_name(name: object) -> str:

@@ -13,7 +13,7 @@ from alertify.db.models.enums import PingKind
 from alertify.db.models.monitoring import Monitor, Ping
 from alertify.monitors.service import get_monitor
 from alertify.monitors.status import mark_failed, mark_started, mark_succeeded
-from alertify.pings.errors import PingNotFound
+from alertify.pings.errors import OnlyPost, PingNotFound
 from alertify.plans import PingHistory, enforce_plan
 
 _LATEST = 50
@@ -34,6 +34,7 @@ async def record_ping(
     body: str | None = None,
     rid: uuid.UUID | None = None,
     exit_code: int | None = None,
+    method: str = "POST",
 ) -> Monitor:
     """Insert one ping for this token and apply the single matching rule.
 
@@ -47,12 +48,20 @@ async def record_ping(
     plain success, start, fail, or log uses. The code is not copied into
     events. A log ping inserts the row and leaves status, the deadline,
     ``last_ping_at``, and incidents unchanged. It writes no event.
+
+    ``method`` is the HTTP method. Callers that are not HTTP pass the default
+    POST, which records. The token is resolved before ``only_post`` is read.
+    When that flag is true, anything other than POST raises ``OnlyPost`` and
+    inserts nothing. Starlette 1.10 leaves HEAD as HEAD, so HEAD is not POST.
     """
     moment = _require_aware(now)
     ping_kind = _require_kind(kind)
     run_id = _require_rid(rid)
     code = _require_exit_code(exit_code, ping_kind)
+    http_method = _require_method(method)
     monitor = await _lock_by_token(session, token)
+    if monitor.only_post and http_method != "POST":
+        raise OnlyPost
     duration_ms = None
     if ping_kind in _COMPLETIONS:
         duration_ms = await _paired_duration(session, monitor, run_id, moment)
@@ -123,6 +132,13 @@ def _require_kind(kind: PingKind) -> PingKind:
         return PingKind(kind)
     except ValueError as exc:
         raise ValueError("Ping kind must be success, start, fail, or log.") from exc
+
+
+def _require_method(method: str) -> str:
+    """Normalize an HTTP method. The token is not part of this check."""
+    if not isinstance(method, str) or method.strip() == "":
+        raise ValueError("method must be an HTTP method")
+    return method.strip().upper()
 
 
 def _require_rid(rid: uuid.UUID | None) -> uuid.UUID | None:

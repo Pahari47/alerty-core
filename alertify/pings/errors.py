@@ -15,6 +15,17 @@ class InvalidRid(Exception):
         super().__init__("Invalid rid")
 
 
+class OnlyPost(Exception):
+    """A non-POST ping arrived for a monitor that records POST only.
+
+    The message never includes the token. Raising this inserts no ping and
+    changes no status, deadline, incident, or event.
+    """
+
+    def __init__(self) -> None:
+        super().__init__("Only POST")
+
+
 class InvalidExitCode(Exception):
     """The exit-code path segment is not an integer from 0 through 255.
 

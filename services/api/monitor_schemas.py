@@ -22,6 +22,7 @@ class MonitorCreateRequest(BaseModel):
     project_id: uuid.UUID | None = None
     tags: list[str] = Field(default_factory=list)
     schedule: dict[str, Any]
+    only_post: bool = False
 
 
 class MonitorUpdateRequest(BaseModel):
@@ -30,6 +31,7 @@ class MonitorUpdateRequest(BaseModel):
     project_id: uuid.UUID | None = None
     tags: list[str] | None = None
     schedule: dict[str, Any] | None = None
+    only_post: bool = False
 
 
 class MonitorChannelsRequest(BaseModel):
@@ -76,6 +78,7 @@ class MonitorResponse(BaseModel):
     updated_at: datetime
     channels_customized: bool
     channel_ids: list[uuid.UUID]
+    only_post: bool
     badge_token: str
     badge_url: str
     tag_badges: list[TagBadgeResponse]
@@ -109,6 +112,7 @@ def to_monitor_response(
         updated_at=monitor.updated_at,
         channels_customized=monitor.channels_customized,
         channel_ids=stored,
+        only_post=monitor.only_post,
         badge_token=link.token,
         badge_url=badge_url_for(link.token),
         tag_badges=[

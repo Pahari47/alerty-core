@@ -41,7 +41,12 @@ async def ingest() -> AsyncIterator[AsyncClient]:
         yield client
 
 
-async def _new_monitor(email: str, *, grace: int = 300) -> tuple[uuid.UUID, str]:
+async def _new_monitor(
+    email: str,
+    *,
+    grace: int = 300,
+    only_post: bool = False,
+) -> tuple[uuid.UUID, str]:
     async with session_factory() as session:
         created = await signup(session, "Ada", email, _PASSWORD)
         monitor = await create_monitor(
@@ -53,11 +58,20 @@ async def _new_monitor(email: str, *, grace: int = 300) -> tuple[uuid.UUID, str]
             tags=[],
             schedule=_INTERVAL,
             now=datetime.now(UTC),
+            only_post=only_post,
         )
         monitor_id = monitor.id
         token = monitor.ping_token
         await session.commit()
     return monitor_id, token
+
+
+async def _set_only_post(monitor_id: uuid.UUID, only_post: bool) -> None:
+    async with session_factory() as session:
+        monitor = await session.get(Monitor, monitor_id)
+        assert monitor is not None
+        monitor.only_post = only_post
+        await session.commit()
 
 
 async def _stored(monitor_id: uuid.UUID) -> dict[str, object]:
@@ -1056,3 +1070,222 @@ async def test_invalid_exit_code_is_checked_after_the_rate_limit(
     monkeypatch.undo()
     assert await _stored(monitor_id) == before
     assert await _ping_count(monitor_id) == count
+
+
+def _head_length(response: Any) -> int:
+    """httpx drops a HEAD body. The length is the body the handler returned."""
+    assert response.headers["content-type"].startswith("text/plain")
+    return int(response.headers["content-length"])
+
+
+_READS = (
+    ("GET", ""),
+    ("GET", "/start"),
+    ("GET", "/fail"),
+    ("GET", "/0"),
+    ("GET", "/1"),
+    ("HEAD", ""),
+)
+
+
+async def test_get_and_head_still_record_when_only_post_is_false(ingest: AsyncClient) -> None:
+    monitor_id, token = await _new_monitor("get-open@example.com")
+    got = await ingest.get(f"/ping/{token}")
+    assert got.status_code == 200
+    assert got.text == "ok\n"
+    head = await ingest.head(f"/ping/{token}")
+    assert head.status_code == 200
+    assert head.text == ""
+    assert _head_length(head) == len(b"ok\n")
+    stored = await _stored(monitor_id)
+    assert stored["status"] == "up"
+    assert stored["last_ping_at"] is not None
+    assert await _kinds(monitor_id) == ["success", "success"]
+
+
+async def test_only_post_ignores_reads_and_post_still_records(
+    ingest: AsyncClient,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    rid = "550e8400-e29b-41d4-a716-446655440000"
+    ingest_app.state.limiter = PingRateLimiter(per_minute=60, burst=30)
+    monitor_id, token = await _new_monitor("only-post@example.com", only_post=True)
+    before = await _stored(monitor_id)
+    assert before["status"] == "new"
+    assert before["last_ping_at"] is None
+    assert before["next_expected_at"] is None
+    assert await _event_types(monitor_id) == []
+    assert await _open_incident_count(monitor_id) == 0
+
+    with caplog.at_level(logging.DEBUG):
+        for method, path in _READS:
+            response = await ingest.request(method, f"/ping/{token}{path}", content=b"secret-body")
+            assert response.status_code == 200, path
+            assert token not in response.text
+            assert "secret-body" not in response.text
+            if method == "HEAD":
+                assert response.text == ""
+                assert _head_length(response) == len(b"Only POST\n")
+            else:
+                assert response.text == "Only POST\n"
+                assert response.headers["content-type"].startswith("text/plain")
+    assert "secret-body" not in caplog.text
+    assert token not in _our_logs(caplog)
+    assert "secret-body" not in _our_logs(caplog)
+    assert await _stored(monitor_id) == before
+    assert await _kinds(monitor_id) == []
+    assert await _event_types(monitor_id) == []
+    assert await _open_incident_count(monitor_id) == 0
+
+    posted = await ingest.post(f"/ping/{token}")
+    assert posted.status_code == 200
+    assert posted.text == "ok\n"
+    after_success = await _stored(monitor_id)
+    assert after_success["status"] == "up"
+    assert after_success["last_ping_at"] is not None
+    assert after_success["next_expected_at"] is not None
+    assert await _kinds(monitor_id) == ["success"]
+
+    for method, path in (("GET", "/start"), ("GET", "/fail"), ("GET", "/0"), ("GET", "/1")):
+        ignored = await ingest.request(method, f"/ping/{token}{path}")
+        assert ignored.status_code == 200
+        assert ignored.text == "Only POST\n"
+    assert await _stored(monitor_id) == after_success
+    assert await _kinds(monitor_id) == ["success"]
+    assert await _event_types(monitor_id) == ["ping.received"]
+    assert await _open_incident_count(monitor_id) == 0
+
+    started = await ingest.post(f"/ping/{token}/start", params={"rid": rid}, content="boot")
+    failed = await ingest.post(f"/ping/{token}/fail", content="disk full")
+    logged = await ingest.post(f"/ping/{token}/log", content="note")
+    coded = await ingest.post(f"/ping/{token}/1", params={"rid": rid}, content="exit one")
+    for response in (started, failed, logged, coded):
+        assert response.status_code == 200
+        assert response.text == "ok\n"
+    rows = await _coded(monitor_id)
+    assert [(row["kind"], row["exit_code"], row["body"]) for row in rows] == [
+        ("success", None, None),
+        ("start", None, "boot"),
+        ("fail", None, "disk full"),
+        ("log", None, "note"),
+        ("fail", 1, "exit one"),
+    ]
+    assert rows[1]["rid"] == uuid.UUID(rid)
+    assert rows[4]["rid"] == uuid.UUID(rid)
+    assert isinstance(rows[4]["duration_ms"], int)
+    stored = await _stored(monitor_id)
+    assert stored["status"] == "down"
+    assert stored["last_ping_at"] == after_success["last_ping_at"]
+    assert await _open_incident_count(monitor_id) == 1
+    assert (await _event_types(monitor_id)).count("monitor.down") == 1
+
+
+async def test_get_log_is_method_not_allowed_in_both_modes(ingest: AsyncClient) -> None:
+    monitor_id, token = await _new_monitor("log-method@example.com")
+    assert (await ingest.post(f"/ping/{token}")).status_code == 200
+    closed = await ingest.get(f"/ping/{token}/log")
+    assert closed.status_code == 405
+    assert closed.text != "ok\n"
+    assert closed.text != "Only POST\n"
+    assert await _ping_count(monitor_id) == 1
+
+    await _set_only_post(monitor_id, True)
+    still = await ingest.get(f"/ping/{token}/log")
+    assert still.status_code == 405
+    assert still.text != "Only POST\n"
+    assert await _ping_count(monitor_id) == 1
+    assert (await _stored(monitor_id))["status"] == "up"
+
+
+async def test_unknown_token_get_and_head_are_404(ingest: AsyncClient) -> None:
+    token = "not-a-real-ping-token-0123456789"
+    got = await ingest.get(f"/ping/{token}")
+    assert got.status_code == 404
+    assert got.text == "Ping token not found\n"
+    assert token not in got.text
+    head = await ingest.head(f"/ping/{token}")
+    assert head.status_code == 404
+    assert head.text == ""
+    assert _head_length(head) == len(b"Ping token not found\n")
+    assert token not in head.text
+    async with session_factory() as session:
+        count = await session.scalar(select(func.count()).select_from(Ping))
+        assert count == 0
+
+
+async def test_only_post_keeps_bad_rid_and_bad_exit_code(
+    ingest: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monitor_id, token = await _new_monitor("only-post-bad@example.com", only_post=True)
+    before = await _stored(monitor_id)
+    count = await _ping_count(monitor_id)
+
+    def fail_open(*args: object, **kwargs: object) -> None:
+        raise AssertionError("rejected ping opened a database session")
+
+    monkeypatch.setattr("services.ingest.main.session_factory", fail_open)
+    for method in ("GET", "POST", "HEAD"):
+        bad_rid = await ingest.request(
+            method,
+            f"/ping/{token}",
+            params=[("rid", "nope")],
+            content=b"secret-body",
+        )
+        assert bad_rid.status_code == 400
+        if method == "HEAD":
+            assert _head_length(bad_rid) == len(b"Invalid rid\n")
+        else:
+            assert bad_rid.text == "Invalid rid\n"
+        assert "secret-body" not in bad_rid.text
+        assert token not in bad_rid.text
+        bad_code = await ingest.request(method, f"/ping/{token}/256")
+        assert bad_code.status_code == 400
+        if method == "HEAD":
+            assert _head_length(bad_code) == len(b"Invalid exit code\n")
+        else:
+            assert bad_code.text == "Invalid exit code\n"
+        empty = await ingest.request(method, f"/ping/{token}/")
+        assert empty.status_code == 400
+        if method == "HEAD":
+            assert _head_length(empty) == len(b"Invalid exit code\n")
+        else:
+            assert empty.text == "Invalid exit code\n"
+    monkeypatch.undo()
+    assert await _stored(monitor_id) == before
+    assert await _ping_count(monitor_id) == count
+
+
+async def test_ignored_read_still_consumes_the_rate_limit(ingest: AsyncClient) -> None:
+    ingest_app.state.limiter = PingRateLimiter(per_minute=60, burst=2)
+    monitor_id, token = await _new_monitor("only-post-limit@example.com", only_post=True)
+    head = await ingest.head(f"/ping/{token}")
+    got = await ingest.get(f"/ping/{token}")
+    limited = await ingest.get(f"/ping/{token}")
+    assert head.status_code == 200
+    assert _head_length(head) == len(b"Only POST\n")
+    assert got.status_code == 200
+    assert got.text == "Only POST\n"
+    assert limited.status_code == 429
+    assert limited.text == "Too many pings\n"
+    assert await _ping_count(monitor_id) == 0
+    assert (await _stored(monitor_id))["status"] == "new"
+    assert (await _stored(monitor_id))["last_ping_at"] is None
+
+
+async def test_clearing_only_post_lets_get_record(ingest: AsyncClient) -> None:
+    monitor_id, token = await _new_monitor("only-post-off@example.com", only_post=True)
+    ignored = await ingest.get(f"/ping/{token}")
+    assert ignored.status_code == 200
+    assert ignored.text == "Only POST\n"
+    assert await _kinds(monitor_id) == []
+    assert (await _stored(monitor_id))["status"] == "new"
+
+    await _set_only_post(monitor_id, False)
+    recorded = await ingest.get(f"/ping/{token}")
+    assert recorded.status_code == 200
+    assert recorded.text == "ok\n"
+    stored = await _stored(monitor_id)
+    assert stored["status"] == "up"
+    assert stored["last_ping_at"] is not None
+    assert await _kinds(monitor_id) == ["success"]

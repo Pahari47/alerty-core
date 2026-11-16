@@ -43,6 +43,7 @@ _RESPONSE_KEYS = {
     "updated_at",
     "channels_customized",
     "channel_ids",
+    "only_post",
     "badge_token",
     "badge_url",
     "tag_badges",
@@ -99,6 +100,7 @@ async def _load(monitor_id: uuid.UUID) -> dict[str, object] | None:
             "next_expected_at": monitor.next_expected_at,
             "last_ping_at": monitor.last_ping_at,
             "ping_token": monitor.ping_token,
+            "only_post": monitor.only_post,
         }
 
 
@@ -163,6 +165,7 @@ def _badge_url(token: str) -> str:
 def _assert_monitor_body(body: dict[str, object]) -> None:
     assert set(body) == _RESPONSE_KEYS
     assert isinstance(body["running"], bool)
+    assert isinstance(body["only_post"], bool)
     assert isinstance(body["ping_token"], str)
     assert len(body["ping_token"]) >= 32
     assert body["ping_url"] == _ping_url(str(body["ping_token"]))
@@ -1010,3 +1013,98 @@ async def test_replace_channels_for_another_workspace_is_not_found(client: Async
         assert still.json()["name"] == "Theirs"
         assert still.json()["channels_customized"] is False
         assert still.json()["channel_ids"] == []
+
+
+async def test_only_post_defaults_false_and_patch_toggles_it(client: AsyncClient) -> None:
+    await _signup(client)
+    created = await client.post("/v1/monitors", json=_body())
+    assert created.status_code == 201
+    body = created.json()
+    _assert_monitor_body(body)
+    assert body["only_post"] is False
+    monitor_id = body["id"]
+    stored = await _load(uuid.UUID(monitor_id))
+    assert stored is not None
+    assert stored["only_post"] is False
+
+    listed = await client.get("/v1/monitors")
+    assert listed.status_code == 200
+    assert listed.json()[0]["only_post"] is False
+    fetched = await client.get(f"/v1/monitors/{monitor_id}")
+    assert fetched.status_code == 200
+    assert fetched.json()["only_post"] is False
+
+    omitted = await client.patch(f"/v1/monitors/{monitor_id}", json={"name": "Renamed"})
+    assert omitted.status_code == 200
+    assert omitted.json()["name"] == "Renamed"
+    assert omitted.json()["only_post"] is False
+    renamed = await _load(uuid.UUID(monitor_id))
+    assert renamed is not None
+    assert renamed["only_post"] is False
+
+    enabled = await client.post("/v1/monitors", json=_body(name="Strict", only_post=True))
+    assert enabled.status_code == 201
+    enabled_body = enabled.json()
+    _assert_monitor_body(enabled_body)
+    assert enabled_body["only_post"] is True
+    strict_id = enabled_body["id"]
+    strict = await _load(uuid.UUID(strict_id))
+    assert strict is not None
+    assert strict["only_post"] is True
+
+    explicit_false = await client.post("/v1/monitors", json=_body(name="Open", only_post=False))
+    assert explicit_false.status_code == 201
+    assert explicit_false.json()["only_post"] is False
+
+    before = await _count(Monitor)
+    null_create = await client.post("/v1/monitors", json=_body(name="Null", only_post=None))
+    null_patch = await client.patch(f"/v1/monitors/{monitor_id}", json={"only_post": None})
+    assert null_create.status_code == 422
+    assert null_patch.status_code == 422
+    assert await _count(Monitor) == before
+    untouched = await _load(uuid.UUID(monitor_id))
+    assert untouched is not None
+    assert untouched["only_post"] is False
+
+    turned_on = await client.patch(f"/v1/monitors/{monitor_id}", json={"only_post": True})
+    assert turned_on.status_code == 200
+    assert turned_on.json()["only_post"] is True
+    assert turned_on.json()["name"] == "Renamed"
+    left = await client.patch(f"/v1/monitors/{monitor_id}", json={"grace_period_seconds": 300})
+    assert left.status_code == 200
+    assert left.json()["only_post"] is True
+    assert left.json()["grace_period_seconds"] == 300
+    kept = await _load(uuid.UUID(monitor_id))
+    assert kept is not None
+    assert kept["only_post"] is True
+
+    turned_off = await client.patch(f"/v1/monitors/{monitor_id}", json={"only_post": False})
+    assert turned_off.status_code == 200
+    assert turned_off.json()["only_post"] is False
+
+    paused = await client.post(f"/v1/monitors/{monitor_id}/pause")
+    assert paused.status_code == 200
+    assert paused.json()["status"] == "paused"
+    assert paused.json()["only_post"] is False
+    resumed = await client.post(f"/v1/monitors/{monitor_id}/resume")
+    assert resumed.status_code == 200
+    assert resumed.json()["status"] == "new"
+    assert resumed.json()["only_post"] is False
+
+    await client.patch(f"/v1/monitors/{strict_id}", json={"only_post": True})
+    channel = await client.post("/v1/channels", json=_channel_body("Slack", _SLACK))
+    assert channel.status_code == 201
+    replaced = await client.put(
+        f"/v1/monitors/{strict_id}/channels",
+        json={"channel_ids": [channel.json()["id"]]},
+    )
+    assert replaced.status_code == 200
+    _assert_monitor_body(replaced.json())
+    assert replaced.json()["only_post"] is True
+    assert replaced.json()["channels_customized"] is True
+
+    again = await client.get("/v1/monitors")
+    by_id = {item["id"]: item["only_post"] for item in again.json()}
+    assert by_id[monitor_id] is False
+    assert by_id[strict_id] is True
+    assert by_id[explicit_false.json()["id"]] is False

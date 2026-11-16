@@ -109,6 +109,7 @@ erDiagram
         int grace_period_seconds
         array tags
         bool channels_customized
+        bool only_post
         string ping_token UK
         timestamptz next_expected_at "nullable"
         timestamptz last_ping_at "nullable"

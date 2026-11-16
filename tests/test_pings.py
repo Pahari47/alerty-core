@@ -18,7 +18,7 @@ from alertify.db.models.monitoring import Incident, Monitor, Ping
 from alertify.db.session import session_factory
 from alertify.monitors import create_monitor, pause_monitor
 from alertify.monitors.status import mark_missed
-from alertify.pings import InvalidExitCode, PingNotFound, parse_exit_code, record_ping
+from alertify.pings import InvalidExitCode, OnlyPost, PingNotFound, parse_exit_code, record_ping
 
 UTC = timezone.utc
 _PASSWORD = "correct-horse"
@@ -162,6 +162,49 @@ async def test_unknown_token_inserts_nothing() -> None:
     stored = await _stored(monitor_id)
     assert stored["status"] == "new"
     assert stored["last_ping_at"] is None
+
+
+async def test_only_post_rejects_get_and_head_before_insert() -> None:
+    async with session_factory() as session:
+        monitor = await _create(session, "only-post-rule@example.com")
+        monitor.only_post = True
+        token = monitor.ping_token
+        monitor_id = monitor.id
+        await session.commit()
+        for method in ("GET", "HEAD", "head"):
+            with pytest.raises(OnlyPost) as caught:
+                await record_ping(
+                    session,
+                    token,
+                    PingKind.SUCCESS,
+                    _FROZEN_NOW,
+                    method=method,
+                    body="secret-body",
+                )
+            assert str(caught.value) == "Only POST"
+            assert token not in str(caught.value)
+            assert "secret-body" not in str(caught.value)
+        count = await session.scalar(select(func.count()).select_from(Ping))
+        assert count == 0
+        await session.rollback()
+
+    stored = await _stored(monitor_id)
+    assert stored["status"] == "new"
+    assert stored["last_ping_at"] is None
+    assert await _pings(monitor_id) == []
+    assert await _events(monitor_id) == []
+
+    async with session_factory() as session:
+        updated = await record_ping(
+            session,
+            token,
+            PingKind.SUCCESS,
+            _FROZEN_NOW,
+            method="POST",
+        )
+        assert updated.status == "up"
+        await session.commit()
+    assert [row["kind"] for row in await _pings(monitor_id)] == ["success"]
 
 
 async def test_naive_now_raises_and_inserts_nothing() -> None:

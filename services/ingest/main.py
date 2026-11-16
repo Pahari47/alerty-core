@@ -19,6 +19,7 @@ from alertify.db.session import session_factory
 from alertify.pings import (
     InvalidExitCode,
     InvalidRid,
+    OnlyPost,
     PingNotFound,
     PingRateLimiter,
     parse_exit_code,
@@ -66,18 +67,24 @@ async def ping_log(token: str, request: Request) -> PlainTextResponse:
     return await _record(token, PingKind.LOG, request)
 
 
+# This FastAPI build does not add HEAD to an APIRoute. Starlette's own Route
+# would. HEAD is registered here so it hits the same handler and sees method
+# HEAD. record_ping then treats it like GET.
+@app.head("/ping/{token}/start")
 @app.get("/ping/{token}/start")
 @app.post("/ping/{token}/start")
 async def ping_start(token: str, request: Request) -> PlainTextResponse:
     return await _record(token, PingKind.START, request)
 
 
+@app.head("/ping/{token}/fail")
 @app.get("/ping/{token}/fail")
 @app.post("/ping/{token}/fail")
 async def ping_fail(token: str, request: Request) -> PlainTextResponse:
     return await _record(token, PingKind.FAIL, request)
 
 
+@app.head("/ping/{token}/")
 @app.get("/ping/{token}/")
 @app.post("/ping/{token}/")
 async def ping_empty(token: str, request: Request) -> PlainTextResponse:
@@ -87,6 +94,7 @@ async def ping_empty(token: str, request: Request) -> PlainTextResponse:
     return PlainTextResponse("Invalid exit code\n", status_code=400)
 
 
+@app.head("/ping/{token}/{code:exit}")
 @app.get("/ping/{token}/{code:exit}")
 @app.post("/ping/{token}/{code:exit}")
 async def ping_exit(token: str, code: str, request: Request) -> PlainTextResponse:
@@ -106,6 +114,7 @@ async def ping_exit(token: str, code: str, request: Request) -> PlainTextRespons
     return await _accept(token, kind, request, exit_code=exit_code)
 
 
+@app.head("/ping/{token}")
 @app.get("/ping/{token}")
 @app.post("/ping/{token}")
 async def ping_success(token: str, request: Request) -> PlainTextResponse:
@@ -132,6 +141,7 @@ async def _accept(
     body = await _read_body(request)
     async with session_factory() as session:
         try:
+            # HEAD stays HEAD. record_ping rejects it with GET when only_post is set.
             await record_ping(
                 session,
                 token,
@@ -140,11 +150,15 @@ async def _accept(
                 body=body,
                 rid=rid,
                 exit_code=exit_code,
+                method=request.method,
             )
             await session.commit()
         except PingNotFound:
             await session.rollback()
             return PlainTextResponse("Ping token not found\n", status_code=404)
+        except OnlyPost:
+            await session.rollback()
+            return PlainTextResponse("Only POST\n")
         except Exception:
             await session.rollback()
             raise
