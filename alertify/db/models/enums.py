@@ -36,6 +36,7 @@ class PingKind(StrEnum):
     SUCCESS = "success"
     START = "start"
     FAIL = "fail"
+    LOG = "log"
 
 
 class ChannelType(StrEnum):

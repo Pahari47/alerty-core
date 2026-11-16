@@ -11,6 +11,7 @@ from sqlalchemy import (
     Index,
     Integer,
     String,
+    Text,
     UniqueConstraint,
     func,
     text,
@@ -222,6 +223,11 @@ class Ping(Base):
         DateTime(timezone=True),
         nullable=False,
         server_default=func.now(),
+    )
+    body: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        comment="POST body kept for this ping. Null when the request had no body.",
     )
     created_at: Mapped[datetime] = created_at_column()
     updated_at: Mapped[datetime] = updated_at_column()

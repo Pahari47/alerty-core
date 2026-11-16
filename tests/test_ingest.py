@@ -2,18 +2,24 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select
 
 from alertify.auth.service import signup
+from alertify.config import settings
+from alertify.db.models.delivery import Channel, Event
 from alertify.db.models.monitoring import Incident, Monitor, Ping
 from alertify.db.session import session_factory
 from alertify.monitors import create_monitor
+from alertify.notifications import deliver_one, enqueue_one, send
 from alertify.pings import PingRateLimiter
 from services.ingest.main import app as ingest_app
 
@@ -61,6 +67,7 @@ async def _stored(monitor_id: uuid.UUID) -> dict[str, object]:
         return {
             "status": monitor.status,
             "next_expected_at": monitor.next_expected_at,
+            "last_ping_at": monitor.last_ping_at,
         }
 
 
@@ -82,6 +89,30 @@ async def _ping_count(monitor_id: uuid.UUID) -> int:
             select(func.count()).select_from(Ping).where(Ping.monitor_id == monitor_id)
         )
         return int(count or 0)
+
+
+async def _bodies(monitor_id: uuid.UUID) -> list[tuple[str, str | None]]:
+    async with session_factory() as session:
+        rows = (
+            await session.scalars(
+                select(Ping)
+                .where(Ping.monitor_id == monitor_id)
+                .order_by(Ping.received_at, Ping.id)
+            )
+        ).all()
+        return [(row.kind, row.body) for row in rows]
+
+
+async def _event_types(monitor_id: uuid.UUID) -> list[str]:
+    async with session_factory() as session:
+        rows = (
+            await session.scalars(
+                select(Event.type)
+                .where(Event.monitor_id == monitor_id)
+                .order_by(Event.created_at, Event.id)
+            )
+        ).all()
+        return list(rows)
 
 
 async def _open_incident_count(monitor_id: uuid.UUID) -> int:
@@ -197,3 +228,277 @@ async def test_valid_token_succeeds_without_a_session_cookie(ingest: AsyncClient
     assert response.text == "ok\n"
     stored = await _stored(monitor_id)
     assert stored["status"] == "up"
+
+
+_BODY_CAP = 102400
+_OUR_LOGGERS = (
+    "services.ingest",
+    "alertify.pings",
+    "alertify.monitors",
+    "alertify.notifications",
+)
+_SLACK_URL = "https://hooks.slack.com/services/T00/B00/secret"
+_TELEGRAM_TOKEN = "123456:ABC-DEF"
+_WEBHOOK_URL = "https://ops.example.com/hooks/alertify"
+
+
+class _Capture:
+    """Records channel sends. It does not dial out and it does not log."""
+
+    def __init__(self) -> None:
+        self.requests: list[dict[str, Any]] = []
+        self.emails: list[dict[str, Any]] = []
+
+    async def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        json: dict[str, Any],
+        headers: dict[str, str] | None = None,
+    ) -> Any:
+        self.requests.append({"method": method, "url": url, "json": json})
+        return type("Response", (), {"status_code": 200})()
+
+    async def send_mail(self, **kwargs: Any) -> None:
+        self.emails.append(kwargs)
+
+
+def _our_logs(caplog: pytest.LogCaptureFixture) -> str:
+    return "\n".join(
+        record.getMessage()
+        for record in caplog.records
+        if record.name.startswith(_OUR_LOGGERS)
+    )
+
+
+@pytest.mark.parametrize(
+    ("path", "kind"),
+    [("", "success"), ("/start", "start"), ("/fail", "fail"), ("/log", "log")],
+)
+async def test_post_stores_the_body(ingest: AsyncClient, path: str, kind: str) -> None:
+    monitor_id, token = await _new_monitor(f"store-{kind}@example.com")
+    response = await ingest.post(f"/ping/{token}{path}", content="note")
+    assert response.status_code == 200
+    assert response.text == "ok\n"
+    assert await _bodies(monitor_id) == [(kind, "note")]
+
+
+@pytest.mark.parametrize(
+    ("path", "kind"),
+    [("", "success"), ("/start", "start"), ("/fail", "fail")],
+)
+async def test_get_stores_a_null_body(ingest: AsyncClient, path: str, kind: str) -> None:
+    monitor_id, token = await _new_monitor(f"get-{kind}@example.com")
+    response = await ingest.request("GET", f"/ping/{token}{path}", content=b"ignore-me")
+    assert response.status_code == 200
+    assert response.text == "ok\n"
+    assert await _bodies(monitor_id) == [(kind, None)]
+
+
+async def test_post_body_drops_nul_and_invalid_utf8(ingest: AsyncClient) -> None:
+    monitor_id, token = await _new_monitor("nul@example.com")
+    kept = await ingest.post(f"/ping/{token}/log", content=b"a\x00b\xffc")
+    empty = await ingest.post(f"/ping/{token}/start", content=b"\x00\xff")
+    assert kept.status_code == 200
+    assert empty.status_code == 200
+    assert await _bodies(monitor_id) == [("log", "abc"), ("start", None)]
+
+
+async def test_post_body_is_stored_at_the_cap(ingest: AsyncClient) -> None:
+    monitor_id, token = await _new_monitor("capped@example.com")
+    response = await ingest.post(f"/ping/{token}/log", content=b"x" * (_BODY_CAP + 50))
+    assert response.status_code == 200
+    assert response.text == "ok\n"
+    assert await _bodies(monitor_id) == [("log", "x" * _BODY_CAP)]
+
+
+async def test_cap_drops_a_character_split_at_the_boundary(ingest: AsyncClient) -> None:
+    monitor_id, token = await _new_monitor("split@example.com")
+    # The cap lands on the first byte of U+00E9, so that character is dropped.
+    payload = b"a" * (_BODY_CAP - 1) + "é".encode() + b"TAIL"
+    response = await ingest.post(f"/ping/{token}/log", content=payload)
+    assert response.status_code == 200
+    stored = await _bodies(monitor_id)
+    assert stored == [("log", "a" * (_BODY_CAP - 1))]
+    assert stored[0][1] is not None
+    assert "TAIL" not in stored[0][1]
+
+
+async def test_log_ping_is_listed_and_leaves_state(
+    client: AsyncClient,
+    ingest: AsyncClient,
+) -> None:
+    signed = await client.post(
+        "/v1/auth/signup",
+        json={"name": "Ada", "email": "log-list@example.com", "password": _PASSWORD},
+    )
+    assert signed.status_code == 201
+    created = await client.post("/v1/monitors", json={
+        "name": "Nightly backup",
+        "grace_period_seconds": 300,
+        "schedule": _INTERVAL,
+    })
+    assert created.status_code == 201
+    monitor_id = uuid.UUID(created.json()["id"])
+    token = str(created.json()["ping_token"])
+
+    assert (await ingest.post(f"/ping/{token}")).status_code == 200
+    assert (await ingest.post(f"/ping/{token}/fail")).status_code == 200
+    before = await _stored(monitor_id)
+    events_before = await _event_types(monitor_id)
+    assert before["status"] == "down"
+    assert await _open_incident_count(monitor_id) == 1
+    assert events_before.count("monitor.down") == 1
+    assert "monitor.recovered" not in events_before
+
+    logged = await ingest.post(f"/ping/{token}/log", content="still running")
+    assert logged.status_code == 200
+    assert logged.text == "ok\n"
+    assert logged.headers["content-type"].startswith("text/plain")
+
+    after = await _stored(monitor_id)
+    assert after["status"] == before["status"]
+    assert after["next_expected_at"] == before["next_expected_at"]
+    assert after["last_ping_at"] == before["last_ping_at"]
+    assert await _open_incident_count(monitor_id) == 1
+    assert await _event_types(monitor_id) == events_before
+
+    listed = await client.get(f"/v1/monitors/{monitor_id}/pings")
+    assert listed.status_code == 200
+    rows = listed.json()
+    assert [row["kind"] for row in rows] == ["log", "fail", "success"]
+    assert rows[0]["body"] == "still running"
+    assert set(rows[0]) == {"id", "kind", "received_at", "body"}
+    assert rows[1]["body"] is None
+    assert rows[2]["body"] is None
+
+    missing_get = await ingest.get(f"/ping/{token}/log")
+    assert missing_get.status_code != 200
+    assert missing_get.text != "ok\n"
+    assert await _ping_count(monitor_id) == 3
+
+
+async def test_unknown_log_token_is_plain_404(
+    ingest: AsyncClient,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    token = "not-a-real-ping-token-0123456789"
+    with caplog.at_level(logging.DEBUG):
+        response = await ingest.post(f"/ping/{token}/log", content="secret-body")
+    assert response.status_code == 404
+    assert response.text == "Ping token not found\n"
+    assert "secret-body" not in response.text
+    assert "secret-body" not in caplog.text
+    assert token not in response.text
+
+
+async def test_log_shares_the_per_token_limit(ingest: AsyncClient) -> None:
+    ingest_app.state.limiter = PingRateLimiter(per_minute=60, burst=2)
+    monitor_id, token = await _new_monitor("log-limit@example.com")
+    assert (await ingest.post(f"/ping/{token}")).status_code == 200
+    assert (await ingest.post(f"/ping/{token}/log", content="one")).status_code == 200
+    third = await ingest.post(f"/ping/{token}/log", content="two")
+    assert third.status_code == 429
+    assert third.text == "Too many pings\n"
+    assert third.headers["content-type"].startswith("text/plain")
+    assert await _ping_count(monitor_id) == 2
+
+
+async def test_fail_body_is_stored_and_sent_without_being_logged(
+    ingest: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(settings, "smtp_host", "smtp.example.com")
+    monkeypatch.setattr(settings, "smtp_port", 2525)
+    monkeypatch.setattr(settings, "smtp_username", "mailer")
+    monkeypatch.setattr(settings, "smtp_password", "smtp-secret")
+    monkeypatch.setattr(settings, "smtp_from", "alerts@example.com")
+    monkeypatch.setattr(settings, "smtp_starttls", True)
+
+    monitor_id, token = await _new_monitor("fail-body@example.com")
+    async with session_factory() as session:
+        monitor = await session.get(Monitor, monitor_id)
+        assert monitor is not None
+        workspace_id = monitor.workspace_id
+        for name, channel_type, config in (
+            ("Mail", "email", {"to": "ada@example.com"}),
+            ("Slack", "slack", {"webhook_url": _SLACK_URL}),
+            ("Telegram", "telegram", {"bot_token": _TELEGRAM_TOKEN, "chat_id": "42"}),
+            ("Hook", "webhook", {"url": _WEBHOOK_URL}),
+        ):
+            session.add(
+                Channel(
+                    workspace_id=workspace_id,
+                    name=name,
+                    type=channel_type,
+                    config=config,
+                    enabled=True,
+                )
+            )
+        await session.commit()
+
+    capture = _Capture()
+
+    async def sender(message: Any, channel: Channel) -> None:
+        await send(message, channel, capture)
+
+    with caplog.at_level(logging.DEBUG):
+        response = await ingest.post(f"/ping/{token}/fail", content="disk full")
+        assert response.status_code == 200
+        assert response.text == "ok\n"
+        assert await _bodies(monitor_id) == [("fail", "disk full")]
+
+        async with session_factory() as session:
+            event = await session.scalar(
+                select(Event).where(
+                    Event.monitor_id == monitor_id,
+                    Event.type == "monitor.down",
+                )
+            )
+            assert event is not None
+            assert event.payload["body"] == "disk full"
+            assert token not in json.dumps(event.payload)
+            now = datetime.now(timezone.utc)
+            await session.rollback()
+
+        async with session_factory() as session:
+            queued = await enqueue_one(session, now)
+            assert queued is not None
+            await session.commit()
+
+        delivered = 0
+        while delivered < 4:
+            async with session_factory() as session:
+                note = await deliver_one(session, now, sender=sender)
+                assert note is not None
+                await session.commit()
+            delivered += 1
+        async with session_factory() as session:
+            assert await deliver_one(session, now, sender=sender) is None
+            await session.rollback()
+
+    assert "disk full" not in caplog.text
+    assert "disk full" not in _our_logs(caplog)
+    assert token not in _our_logs(caplog)
+
+    assert len(capture.emails) == 1
+    mail = capture.emails[0]["body"]
+    assert isinstance(mail, str)
+    assert mail.startswith("Nightly backup is down. ")
+    assert mail.endswith("\n\ndisk full")
+    assert "UTC" in mail.split("\n", 1)[0]
+    assert token not in mail
+    assert capture.emails[0]["subject"] == "Nightly backup is down."
+
+    slack = next(item for item in capture.requests if item["url"] == _SLACK_URL)
+    telegram = next(item for item in capture.requests if "api.telegram.org" in item["url"])
+    hook = next(item for item in capture.requests if item["url"] == _WEBHOOK_URL)
+    assert slack["json"]["text"] == mail
+    assert telegram["json"]["text"] == mail
+    assert token not in slack["json"]["text"]
+    assert token not in telegram["json"]["text"]
+    assert hook["json"]["body"] == "disk full"
+    assert token not in json.dumps(hook["json"])
+    assert "disk full" in hook["json"]["body"]

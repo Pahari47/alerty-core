@@ -129,6 +129,7 @@ erDiagram
         uuid monitor_id FK
         string kind
         timestamptz received_at
+        text body "nullable"
         timestamptz created_at
         timestamptz updated_at
     }

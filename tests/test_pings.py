@@ -16,6 +16,7 @@ from alertify.db.models.enums import PingKind
 from alertify.db.models.monitoring import Incident, Monitor, Ping
 from alertify.db.session import session_factory
 from alertify.monitors import create_monitor, pause_monitor
+from alertify.monitors.status import mark_missed
 from alertify.pings import PingNotFound, record_ping
 
 UTC = timezone.utc
@@ -671,3 +672,64 @@ async def test_kind_check_rejects_unknown_value() -> None:
         with pytest.raises(IntegrityError):
             await session.flush()
         await session.rollback()
+
+
+async def test_down_copies_the_latest_non_null_body() -> None:
+    ping_at = datetime(2026, 3, 13, 14, 0, tzinfo=UTC)
+    started = datetime(2026, 3, 13, 14, 5, tzinfo=UTC)
+    failed_at = datetime(2026, 3, 13, 14, 20, tzinfo=UTC)
+    async with session_factory() as session:
+        monitor = await _create(session, "body-down@example.com", now=ping_at)
+        monitor_id = monitor.id
+        token = monitor.ping_token
+        await record_ping(session, token, PingKind.SUCCESS, ping_at, body="disk full")
+        await record_ping(session, token, PingKind.START, started)
+        await record_ping(session, token, PingKind.FAIL, failed_at)
+        await session.commit()
+
+    down = _of_type(await _events(monitor_id), "monitor.down")
+    assert len(down) == 1
+    assert down[0]["payload"] == {"from_status": "up", "body": "disk full"}
+
+
+async def test_recovered_event_copies_the_success_body() -> None:
+    failed_at = datetime(2026, 3, 13, 14, 20, tzinfo=UTC)
+    recovered_at = datetime(2026, 3, 13, 15, 0, tzinfo=UTC)
+    async with session_factory() as session:
+        monitor = await _create(session, "body-recovered@example.com", now=failed_at)
+        monitor_id = monitor.id
+        token = monitor.ping_token
+        await record_ping(session, token, PingKind.FAIL, failed_at, body="disk full")
+        await record_ping(session, token, PingKind.SUCCESS, recovered_at, body="cleared")
+        await session.commit()
+
+    recovered = _of_type(await _events(monitor_id), "monitor.recovered")
+    assert len(recovered) == 1
+    assert recovered[0]["payload"] == {"from_status": "down", "body": "cleared"}
+
+
+async def test_missed_deadline_copies_the_latest_body_and_inserts_no_ping() -> None:
+    ping_at = datetime(2026, 3, 13, 14, 0, tzinfo=UTC)
+    missed_at = datetime(2026, 3, 13, 15, 0, tzinfo=UTC)
+    async with session_factory() as session:
+        monitor = await _create(session, "body-missed@example.com", now=ping_at)
+        monitor_id = monitor.id
+        await record_ping(
+            session,
+            monitor.ping_token,
+            PingKind.SUCCESS,
+            ping_at,
+            body="disk full",
+        )
+        await session.commit()
+
+    async with session_factory() as session:
+        loaded = await session.get(Monitor, monitor_id)
+        assert loaded is not None
+        await mark_missed(session, loaded, missed_at)
+        await session.commit()
+
+    assert [ping["kind"] for ping in await _pings(monitor_id)] == ["success"]
+    down = _of_type(await _events(monitor_id), "monitor.down")
+    assert len(down) == 1
+    assert down[0]["payload"] == {"from_status": "up", "body": "disk full"}

@@ -21,6 +21,10 @@
 | paused + resume, open incident | down, deadline empty, incident stays open, monitor.resumed processed |
 | new, up, or down + resume | MonitorConflict "Monitor is not paused" |
 
+``monitor.down`` and ``monitor.recovered`` copy the monitor's latest non-null
+ping body into the payload under ``body`` when one exists. A missed deadline
+still inserts no ping and uses that same copy. Other events omit ``body``.
+
 Each function flushes and does not commit. ``now`` must be timezone-aware.
 """
 
@@ -33,7 +37,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from alertify.db.models.delivery import Event
 from alertify.db.models.enums import EventType, MonitorStatus, ScheduleType
-from alertify.db.models.monitoring import Incident, Monitor
+from alertify.db.models.monitoring import Incident, Monitor, Ping
 from alertify.monitors.errors import InvalidMonitor, MonitorConflict
 from alertify.monitors.schedule import CronSchedule, interval_deadline, next_deadline
 
@@ -63,13 +67,16 @@ async def change_monitor_status(
 ) -> Monitor:
     """Assign status and write the event, then flush."""
     moment = _require_aware(now)
+    stored_payload = payload
+    if event_type in (EventType.MONITOR_DOWN.value, EventType.MONITOR_RECOVERED.value):
+        stored_payload = await _payload_with_body(session, monitor, payload)
     monitor.status = new_status
     session.add(
         Event(
             workspace_id=monitor.workspace_id,
             monitor_id=monitor.id,
             type=event_type,
-            payload=payload,
+            payload=stored_payload,
             processed_at=moment if processed else None,
         )
     )
@@ -137,7 +144,10 @@ async def mark_failed(session: AsyncSession, monitor: Monitor, now: datetime) ->
 
 
 async def mark_missed(session: AsyncSession, monitor: Monitor, now: datetime) -> None:
-    """Mark a missed deadline down. This does not insert a ping."""
+    """Mark a missed deadline down. This does not insert a ping.
+
+    The down event still copies the latest stored ping body when one exists.
+    """
     await _mark_down(session, monitor, now)
 
 
@@ -216,6 +226,37 @@ async def _mark_down(session: AsyncSession, monitor: Monitor, now: datetime) -> 
         payload={"from_status": previous},
         processed=False,
     )
+
+
+async def _payload_with_body(
+    session: AsyncSession,
+    monitor: Monitor,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    """Add ``body`` when this monitor has a stored ping body. Otherwise omit it."""
+    body = await _latest_ping_body(session, monitor)
+    if body is None:
+        return payload
+    copied = dict(payload)
+    copied["body"] = body
+    return copied
+
+
+async def _latest_ping_body(session: AsyncSession, monitor: Monitor) -> str | None:
+    """The newest non-null ping body for this monitor, scoped to its workspace."""
+    body = await session.scalar(
+        select(Ping.body)
+        .where(
+            Ping.workspace_id == monitor.workspace_id,
+            Ping.monitor_id == monitor.id,
+            Ping.body.is_not(None),
+        )
+        .order_by(Ping.received_at.desc(), Ping.id.desc())
+        .limit(1)
+    )
+    if not isinstance(body, str) or body == "":
+        return None
+    return body
 
 
 def _require_aware(now: datetime) -> datetime:

@@ -18,7 +18,7 @@ UTC = timezone.utc
 _PASSWORD = "correct-horse"
 _INTERVAL = {"type": "interval", "every": 30, "unit": "minutes"}
 _KINDS = (PingKind.SUCCESS, PingKind.START, PingKind.FAIL)
-_KEYS = {"id", "kind", "received_at"}
+_KEYS = {"id", "kind", "received_at", "body"}
 
 
 def _monitor(**overrides: object) -> dict[str, object]:
@@ -89,6 +89,7 @@ async def test_lists_newest_pings_and_caps_at_50(client: AsyncClient) -> None:
     assert {"success", "start", "fail"} <= {item["kind"] for item in body}
     for item, row in zip(body, stored[:50], strict=True):
         assert set(item) == _KEYS
+        assert item["body"] is None
         assert item["id"] == str(row.id)
         received = datetime.fromisoformat(item["received_at"])
         assert received.tzinfo is not None

@@ -154,6 +154,7 @@ async def deliver_one(
         occurred_at=event.created_at,
         monitor_id=monitor.id,
         workspace_id=notification.workspace_id,
+        body=_payload_body(event.payload),
     )
     try:
         await sender(message, channel)
@@ -260,6 +261,19 @@ def _delay_seconds(attempt: int) -> int:
     if shift >= 4:
         return _BACKOFF_CAP_SECONDS
     return 60 * (2 ** shift)
+
+
+def _payload_body(payload: object) -> str | None:
+    """The event's stored ping body. Missing and blank values are omitted.
+
+    The body is not logged.
+    """
+    if not isinstance(payload, dict):
+        return None
+    body = payload.get("body")
+    if not isinstance(body, str) or body == "":
+        return None
+    return body
 
 
 def _truncate(message: str) -> str:

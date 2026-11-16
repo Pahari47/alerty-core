@@ -74,13 +74,14 @@ class FakeTransport:
             raise self.error
 
 
-def _message(event_type: str = "monitor.down") -> AlertMessage:
+def _message(event_type: str = "monitor.down", *, body: str | None = None) -> AlertMessage:
     return AlertMessage(
         monitor_name="Nightly backup",
         event_type=event_type,
         occurred_at=_OCCURRED,
         monitor_id=_MONITOR_ID,
         workspace_id=_WORKSPACE_ID,
+        body=body,
     )
 
 
@@ -112,6 +113,26 @@ def test_message_text_includes_the_utc_time() -> None:
         _ = _message("monitor.paused").text
     assert caught.value.retryable is False
     assert "http" not in str(caught.value)
+
+
+def test_message_appends_the_body_after_a_blank_line() -> None:
+    down = _message(body="disk full")
+    assert down.subject == "Nightly backup is down."
+    assert down.text == f"{_DOWN_TEXT}\n\ndisk full"
+    webhook = down.webhook_body()
+    assert webhook["body"] == "disk full"
+    assert webhook["event"] == "monitor.down"
+    assert set(webhook) == {
+        "event",
+        "monitor_id",
+        "monitor_name",
+        "occurred_at",
+        "workspace_id",
+        "body",
+    }
+    recovered = _message("monitor.recovered", body="disk full")
+    assert recovered.text == f"{_RECOVERED_TEXT}\n\ndisk full"
+    assert "body" not in _message().webhook_body()
 
 
 async def test_email_builds_the_message(monkeypatch: pytest.MonkeyPatch) -> None:

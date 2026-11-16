@@ -32,6 +32,8 @@ class Settings(BaseSettings):
     badge_base_url: str = "http://localhost:8000/badge"
     ping_rate_limit_per_minute: int = Field(default=60, gt=0)
     ping_rate_limit_burst: int = Field(default=10, gt=0)
+    # Bytes kept from a POST ping body. The rest are dropped before decode.
+    ping_body_limit_bytes: int = Field(default=102400, gt=0)
     worker_poll_seconds: int = Field(default=60, gt=0)
     # Empty host or from-address means email is not configured. The API still starts.
     smtp_host: str = ""

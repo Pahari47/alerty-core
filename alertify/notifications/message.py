@@ -31,12 +31,15 @@ class AlertMessage:
         occurred_at: datetime,
         monitor_id: uuid.UUID,
         workspace_id: uuid.UUID,
+        body: str | None = None,
     ) -> None:
         self.monitor_name = monitor_name
         self.event_type = event_type
         self.occurred_at = occurred_at
         self.monitor_id = monitor_id
         self.workspace_id = workspace_id
+        # Empty is the same as a missing body. The value is not logged.
+        self.body = body if body else None
 
     @property
     def sentence(self) -> str:
@@ -52,18 +55,27 @@ class AlertMessage:
 
     @property
     def text(self) -> str:
-        """Sentence plus the UTC time, for email, Slack, and Telegram."""
-        return f"{self.sentence} {self.occurred_stamp}"
+        """Sentence plus the UTC time, for email, Slack, and Telegram.
+
+        A stored body follows after a blank line. The body is not logged.
+        """
+        line = f"{self.sentence} {self.occurred_stamp}"
+        if self.body is None:
+            return line
+        return f"{line}\n\n{self.body}"
 
     @property
     def occurred_stamp(self) -> str:
         return self.occurred_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
     def webhook_body(self) -> dict[str, str]:
-        return {
+        payload = {
             "event": self.event_type,
             "monitor_id": str(self.monitor_id),
             "monitor_name": self.monitor_name,
             "occurred_at": self.occurred_at.astimezone(timezone.utc).isoformat(),
             "workspace_id": str(self.workspace_id),
         }
+        if self.body is not None:
+            payload["body"] = self.body
+        return payload

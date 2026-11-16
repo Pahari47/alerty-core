@@ -24,10 +24,15 @@ async def record_ping(
     token: str,
     kind: PingKind,
     now: datetime,
+    *,
+    body: str | None = None,
 ) -> Monitor:
     """Insert one ping for this token and apply the single matching rule.
 
-    The token is the credential. It is not logged and it is not scoped by workspace.
+    The token is the credential. It is not logged and it is not scoped by
+    workspace. ``body`` is stored on the ping and is not logged. None stores
+    null. A log ping inserts the row and leaves status, the deadline,
+    ``last_ping_at``, and incidents unchanged. It writes no event.
     """
     moment = _require_aware(now)
     ping_kind = _require_kind(kind)
@@ -38,14 +43,21 @@ async def record_ping(
             monitor_id=monitor.id,
             kind=ping_kind.value,
             received_at=moment,
+            body=_clean_body(body),
         )
     )
+    # The down or recovery event reads this ping. Flush it first.
+    await session.flush()
+    if ping_kind == PingKind.LOG:
+        return monitor
     if ping_kind == PingKind.SUCCESS:
         await mark_succeeded(session, monitor, moment)
     elif ping_kind == PingKind.START:
         await mark_started(session, monitor, moment)
-    else:
+    elif ping_kind == PingKind.FAIL:
         await mark_failed(session, monitor, moment)
+    else:
+        raise ValueError("Ping kind must be success, start, fail, or log.")
     return monitor
 
 
@@ -88,7 +100,17 @@ def _require_kind(kind: PingKind) -> PingKind:
     try:
         return PingKind(kind)
     except ValueError as exc:
-        raise ValueError("Ping kind must be success, start, or fail.") from exc
+        raise ValueError("Ping kind must be success, start, fail, or log.") from exc
+
+
+def _clean_body(body: str | None) -> str | None:
+    """Store null for an empty body. Postgres text cannot hold a NUL byte."""
+    if body is None:
+        return None
+    cleaned = body.replace("\x00", "")
+    if cleaned == "":
+        return None
+    return cleaned
 
 
 async def _lock_by_token(session: AsyncSession, token: str) -> Monitor:

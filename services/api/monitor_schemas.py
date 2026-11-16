@@ -116,6 +116,7 @@ class PingResponse(BaseModel):
     id: uuid.UUID
     kind: str
     received_at: datetime
+    body: str | None
 
 
 class IncidentResponse(BaseModel):
@@ -125,7 +126,12 @@ class IncidentResponse(BaseModel):
 
 
 def to_ping_response(ping: Ping) -> PingResponse:
-    return PingResponse(id=ping.id, kind=ping.kind, received_at=ping.received_at)
+    return PingResponse(
+        id=ping.id,
+        kind=ping.kind,
+        received_at=ping.received_at,
+        body=ping.body,
+    )
 
 
 def to_incident_response(incident: Incident) -> IncidentResponse:
