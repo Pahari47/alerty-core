@@ -11,6 +11,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    SmallInteger,
     String,
     Text,
     UniqueConstraint,
@@ -205,6 +206,10 @@ class Ping(Base):
     __tablename__ = "pings"
     __table_args__ = (
         values_in("kind", PingKind, "kind"),
+        CheckConstraint(
+            "exit_code IS NULL OR (exit_code >= 0 AND exit_code <= 255)",
+            name="exit_code_range",
+        ),
         Index("ix_pings_monitor_id_received_at", "monitor_id", "received_at"),
         Index("ix_pings_monitor_id_rid_received_at", "monitor_id", "rid", "received_at"),
     )
@@ -240,6 +245,11 @@ class Ping(Base):
         BigInteger,
         nullable=True,
         comment="Whole milliseconds from the paired start. Null when this ping has no pair.",
+    )
+    exit_code: Mapped[int | None] = mapped_column(
+        SmallInteger,
+        nullable=True,
+        comment="Exit status from /ping/{token}/{code}, 0 through 255. Null for any other ping.",
     )
     created_at: Mapped[datetime] = created_at_column()
     updated_at: Mapped[datetime] = updated_at_column()

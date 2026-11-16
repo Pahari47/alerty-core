@@ -33,6 +33,7 @@ async def record_ping(
     *,
     body: str | None = None,
     rid: uuid.UUID | None = None,
+    exit_code: int | None = None,
 ) -> Monitor:
     """Insert one ping for this token and apply the single matching rule.
 
@@ -41,12 +42,16 @@ async def record_ping(
     null. ``rid`` is the optional run id, already a UUID or None. A success
     or fail stores ``duration_ms`` when the latest earlier start, success, or
     fail with that same run id is a start. A log stores the run id and never
-    a duration. A log ping inserts the row and leaves status, the deadline,
+    a duration. ``exit_code`` is stored only for an exit-code ping: 0 with a
+    success, or 1 through 255 with a fail. None stores null, which is what a
+    plain success, start, fail, or log uses. The code is not copied into
+    events. A log ping inserts the row and leaves status, the deadline,
     ``last_ping_at``, and incidents unchanged. It writes no event.
     """
     moment = _require_aware(now)
     ping_kind = _require_kind(kind)
     run_id = _require_rid(rid)
+    code = _require_exit_code(exit_code, ping_kind)
     monitor = await _lock_by_token(session, token)
     duration_ms = None
     if ping_kind in _COMPLETIONS:
@@ -60,6 +65,7 @@ async def record_ping(
             body=_clean_body(body),
             rid=run_id,
             duration_ms=duration_ms,
+            exit_code=code,
         )
     )
     # The down or recovery event reads this ping. Flush it first.
@@ -125,6 +131,19 @@ def _require_rid(rid: uuid.UUID | None) -> uuid.UUID | None:
     if not isinstance(rid, uuid.UUID):
         raise ValueError("rid must be a UUID or None")
     return rid
+
+
+def _require_exit_code(exit_code: int | None, kind: PingKind) -> int | None:
+    """None stores null. 0 is a success. 1 through 255 is a fail."""
+    if exit_code is None:
+        return None
+    if type(exit_code) is not int or exit_code < 0 or exit_code > 255:
+        raise ValueError("exit_code must be an integer from 0 through 255, or None")
+    if exit_code == 0 and kind != PingKind.SUCCESS:
+        raise ValueError("exit_code 0 is a success ping")
+    if exit_code > 0 and kind != PingKind.FAIL:
+        raise ValueError("exit_code 1 through 255 is a fail ping")
+    return exit_code
 
 
 def _clean_body(body: str | None) -> str | None:

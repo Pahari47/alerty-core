@@ -18,7 +18,7 @@ UTC = timezone.utc
 _PASSWORD = "correct-horse"
 _INTERVAL = {"type": "interval", "every": 30, "unit": "minutes"}
 _KINDS = (PingKind.SUCCESS, PingKind.START, PingKind.FAIL)
-_KEYS = {"id", "kind", "received_at", "body", "duration_ms"}
+_KEYS = {"id", "kind", "received_at", "body", "duration_ms", "exit_code"}
 
 
 def _monitor(**overrides: object) -> dict[str, object]:
@@ -92,6 +92,7 @@ async def test_lists_newest_pings_and_caps_at_50(client: AsyncClient) -> None:
         assert "rid" not in item
         assert item["body"] is None
         assert item["duration_ms"] is None or isinstance(item["duration_ms"], int)
+        assert item["exit_code"] is None
         assert item["id"] == str(row.id)
         received = datetime.fromisoformat(item["received_at"])
         assert received.tzinfo is not None
@@ -148,6 +149,47 @@ async def test_list_returns_duration_ms_and_omits_rid(client: AsyncClient) -> No
         assert set(row) == _KEYS
         assert "rid" not in row
         assert row["body"] is None
+        assert row["exit_code"] is None
+
+
+async def test_list_returns_exit_code_and_omits_rid(client: AsyncClient) -> None:
+    await _signup(client, email="exit-list@example.com")
+    created = await client.post("/v1/monitors", json=_monitor())
+    assert created.status_code == 201
+    monitor_id = created.json()["id"]
+    token = str(created.json()["ping_token"])
+    start = datetime.now(UTC).replace(microsecond=0) - timedelta(seconds=5)
+    async with session_factory() as session:
+        await record_ping(session, token, PingKind.SUCCESS, start)
+        await record_ping(
+            session,
+            token,
+            PingKind.FAIL,
+            start + timedelta(seconds=1),
+            exit_code=1,
+            body="disk full",
+        )
+        await record_ping(
+            session,
+            token,
+            PingKind.SUCCESS,
+            start + timedelta(seconds=2),
+            exit_code=0,
+        )
+        await session.commit()
+
+    listed = await client.get(f"/v1/monitors/{monitor_id}/pings")
+    assert listed.status_code == 200
+    body = listed.json()
+    assert [(row["kind"], row["exit_code"]) for row in body] == [
+        ("success", 0),
+        ("fail", 1),
+        ("success", None),
+    ]
+    assert body[1]["body"] == "disk full"
+    for row in body:
+        assert set(row) == _KEYS
+        assert "rid" not in row
 
 
 async def test_pings_require_a_session() -> None:

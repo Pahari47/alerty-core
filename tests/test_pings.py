@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime, timedelta, timezone
+from typing import cast
 
 import pytest
 from sqlalchemy import func, select
@@ -17,7 +18,7 @@ from alertify.db.models.monitoring import Incident, Monitor, Ping
 from alertify.db.session import session_factory
 from alertify.monitors import create_monitor, pause_monitor
 from alertify.monitors.status import mark_missed
-from alertify.pings import PingNotFound, record_ping
+from alertify.pings import InvalidExitCode, PingNotFound, parse_exit_code, record_ping
 
 UTC = timezone.utc
 _PASSWORD = "correct-horse"
@@ -939,3 +940,150 @@ async def test_sub_millisecond_gap_is_zero() -> None:
         await session.commit()
 
     assert (await _runs(monitor_id))[1]["duration_ms"] == 0
+
+
+def test_parse_exit_code_accepts_leading_zeros() -> None:
+    assert parse_exit_code("0") == 0
+    assert parse_exit_code("00") == 0
+    assert parse_exit_code("007") == 7
+    assert parse_exit_code("255") == 255
+
+
+@pytest.mark.parametrize(
+    "segment",
+    ["", "-1", "+1", "1.5", "256", "9" * 40, "start", "nope", " 1", "00.0"],
+)
+def test_parse_exit_code_rejects_anything_outside_0_through_255(segment: str) -> None:
+    with pytest.raises(InvalidExitCode):
+        parse_exit_code(segment)
+
+
+async def test_record_ping_rejects_an_exit_code_before_reading_a_monitor() -> None:
+    async with session_factory() as session:
+        with pytest.raises(ValueError):
+            await record_ping(
+                session,
+                "not-a-token",
+                PingKind.FAIL,
+                _FROZEN_NOW,
+                exit_code=256,
+            )
+        with pytest.raises(ValueError):
+            await record_ping(
+                session,
+                "not-a-token",
+                PingKind.SUCCESS,
+                _FROZEN_NOW,
+                exit_code=cast(int, True),
+            )
+        with pytest.raises(ValueError):
+            await record_ping(
+                session,
+                "not-a-token",
+                PingKind.LOG,
+                _FROZEN_NOW,
+                exit_code=0,
+            )
+        await session.rollback()
+
+
+async def test_exit_code_check_allows_null_and_rejects_out_of_range() -> None:
+    async with session_factory() as session:
+        monitor = await _create(session, "exit-ok@example.com")
+        monitor_id = monitor.id
+        token = monitor.ping_token
+        await record_ping(session, token, PingKind.SUCCESS, _FROZEN_NOW)
+        await record_ping(
+            session,
+            token,
+            PingKind.SUCCESS,
+            _FROZEN_NOW + timedelta(seconds=1),
+            exit_code=0,
+        )
+        await record_ping(
+            session,
+            token,
+            PingKind.FAIL,
+            _FROZEN_NOW + timedelta(seconds=2),
+            exit_code=255,
+        )
+        await record_ping(
+            session,
+            token,
+            PingKind.START,
+            _FROZEN_NOW + timedelta(seconds=3),
+        )
+        await record_ping(
+            session,
+            token,
+            PingKind.LOG,
+            _FROZEN_NOW + timedelta(seconds=4),
+        )
+        await session.commit()
+
+    async with session_factory() as session:
+        rows = (
+            await session.scalars(
+                select(Ping)
+                .where(Ping.monitor_id == monitor_id)
+                .order_by(Ping.received_at, Ping.id)
+            )
+        ).all()
+        assert [(row.kind, row.exit_code) for row in rows] == [
+            ("success", None),
+            ("success", 0),
+            ("fail", 255),
+            ("start", None),
+            ("log", None),
+        ]
+
+    async with session_factory() as session:
+        monitor = await _create(session, "exit-high@example.com")
+        session.add(
+            Ping(
+                workspace_id=monitor.workspace_id,
+                monitor_id=monitor.id,
+                kind="fail",
+                received_at=_FROZEN_NOW,
+                exit_code=256,
+            )
+        )
+        with pytest.raises(IntegrityError):
+            await session.flush()
+        await session.rollback()
+
+    async with session_factory() as session:
+        monitor = await _create(session, "exit-sign@example.com")
+        session.add(
+            Ping(
+                workspace_id=monitor.workspace_id,
+                monitor_id=monitor.id,
+                kind="fail",
+                received_at=_FROZEN_NOW,
+                exit_code=-1,
+            )
+        )
+        with pytest.raises(IntegrityError):
+            await session.flush()
+        await session.rollback()
+
+
+async def test_exit_code_fail_is_not_copied_into_the_event() -> None:
+    failed_at = _FROZEN_NOW
+    async with session_factory() as session:
+        monitor = await _create(session, "exit-event@example.com", now=failed_at)
+        monitor_id = monitor.id
+        await record_ping(
+            session,
+            monitor.ping_token,
+            PingKind.FAIL,
+            failed_at,
+            exit_code=1,
+            body="disk full",
+        )
+        await session.commit()
+
+    down = _of_type(await _events(monitor_id), "monitor.down")
+    assert len(down) == 1
+    assert down[0]["payload"] == {"from_status": "new", "body": "disk full"}
+    assert "exit_code" not in down[0]["payload"]

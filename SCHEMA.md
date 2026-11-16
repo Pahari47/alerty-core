@@ -132,6 +132,7 @@ erDiagram
         text body "nullable"
         uuid rid "nullable"
         bigint duration_ms "nullable"
+        smallint exit_code "nullable"
         timestamptz created_at
         timestamptz updated_at
     }

@@ -13,3 +13,13 @@ class InvalidRid(Exception):
 
     def __init__(self) -> None:
         super().__init__("Invalid rid")
+
+
+class InvalidExitCode(Exception):
+    """The exit-code path segment is not an integer from 0 through 255.
+
+    The message is public. Raising this must not read a monitor or insert a ping.
+    """
+
+    def __init__(self) -> None:
+        super().__init__("Invalid exit code")

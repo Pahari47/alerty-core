@@ -11,12 +11,43 @@ from datetime import datetime, timezone
 
 from fastapi import FastAPI, Request
 from fastapi.responses import PlainTextResponse
+from starlette.convertors import Convertor, register_url_convertor
 
 from alertify.config import settings
 from alertify.db.models.enums import PingKind
 from alertify.db.session import session_factory
-from alertify.pings import InvalidRid, PingNotFound, PingRateLimiter, parse_rid, record_ping
+from alertify.pings import (
+    InvalidExitCode,
+    InvalidRid,
+    PingNotFound,
+    PingRateLimiter,
+    parse_exit_code,
+    parse_rid,
+    record_ping,
+)
 from alertify.pings.body import decode_body
+
+
+class _ExitSegment(Convertor[str]):
+    """One path segment that is not the start, fail, or log route.
+
+    Those words keep their own routes, including GET /log, which stays
+    method-not-allowed instead of becoming an exit-code ping.
+    """
+
+    regex = r"(?!(?:start|fail|log)$)[^/]+"
+
+    def convert(self, value: str) -> str:
+        return value
+
+    def to_string(self, value: str) -> str:
+        text = str(value)
+        if not text or "/" in text:
+            raise ValueError("exit segment must be one non-empty path segment")
+        return text
+
+
+register_url_convertor("exit", _ExitSegment())
 
 app = FastAPI()
 app.state.limiter = PingRateLimiter(
@@ -47,6 +78,34 @@ async def ping_fail(token: str, request: Request) -> PlainTextResponse:
     return await _record(token, PingKind.FAIL, request)
 
 
+@app.get("/ping/{token}/")
+@app.post("/ping/{token}/")
+async def ping_empty(token: str, request: Request) -> PlainTextResponse:
+    """An empty exit-code segment is rejected before rid and the token lookup."""
+    if not app.state.limiter.allow(token):
+        return PlainTextResponse("Too many pings\n", status_code=429)
+    return PlainTextResponse("Invalid exit code\n", status_code=400)
+
+
+@app.get("/ping/{token}/{code:exit}")
+@app.post("/ping/{token}/{code:exit}")
+async def ping_exit(token: str, code: str, request: Request) -> PlainTextResponse:
+    """Record one exit-code ping. 0 is success. 1 through 255 is fail.
+
+    The rate limit is checked first, then the code, then ``rid``, then the
+    token. A bad code does not read the monitor. ``start``, ``fail``, and
+    ``log`` are not this route.
+    """
+    if not app.state.limiter.allow(token):
+        return PlainTextResponse("Too many pings\n", status_code=429)
+    try:
+        exit_code = parse_exit_code(code)
+    except InvalidExitCode:
+        return PlainTextResponse("Invalid exit code\n", status_code=400)
+    kind = PingKind.SUCCESS if exit_code == 0 else PingKind.FAIL
+    return await _accept(token, kind, request, exit_code=exit_code)
+
+
 @app.get("/ping/{token}")
 @app.post("/ping/{token}")
 async def ping_success(token: str, request: Request) -> PlainTextResponse:
@@ -56,6 +115,16 @@ async def ping_success(token: str, request: Request) -> PlainTextResponse:
 async def _record(token: str, kind: PingKind, request: Request) -> PlainTextResponse:
     if not app.state.limiter.allow(token):
         return PlainTextResponse("Too many pings\n", status_code=429)
+    return await _accept(token, kind, request)
+
+
+async def _accept(
+    token: str,
+    kind: PingKind,
+    request: Request,
+    *,
+    exit_code: int | None = None,
+) -> PlainTextResponse:
     try:
         rid = parse_rid(request.query_params.getlist("rid"))
     except InvalidRid:
@@ -70,6 +139,7 @@ async def _record(token: str, kind: PingKind, request: Request) -> PlainTextResp
                 datetime.now(timezone.utc),
                 body=body,
                 rid=rid,
+                exit_code=exit_code,
             )
             await session.commit()
         except PingNotFound:

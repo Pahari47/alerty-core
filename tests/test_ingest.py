@@ -142,6 +142,59 @@ async def _open_incident_count(monitor_id: uuid.UUID) -> int:
         return int(count or 0)
 
 
+async def _open_incident_ids(monitor_id: uuid.UUID) -> list[uuid.UUID]:
+    async with session_factory() as session:
+        rows = (
+            await session.scalars(
+                select(Incident.id)
+                .where(
+                    Incident.monitor_id == monitor_id,
+                    Incident.resolved_at.is_(None),
+                )
+                .order_by(Incident.started_at, Incident.id)
+            )
+        ).all()
+        return list(rows)
+
+
+async def _coded(monitor_id: uuid.UUID) -> list[dict[str, object]]:
+    async with session_factory() as session:
+        rows = (
+            await session.scalars(
+                select(Ping)
+                .where(Ping.monitor_id == monitor_id)
+                .order_by(Ping.received_at, Ping.id)
+            )
+        ).all()
+        return [
+            {
+                "id": row.id,
+                "kind": row.kind,
+                "exit_code": row.exit_code,
+                "body": row.body,
+                "rid": row.rid,
+                "duration_ms": row.duration_ms,
+                "received_at": row.received_at,
+            }
+            for row in rows
+        ]
+
+
+async def _down_payloads(monitor_id: uuid.UUID) -> list[dict[str, object]]:
+    async with session_factory() as session:
+        rows = (
+            await session.scalars(
+                select(Event)
+                .where(
+                    Event.monitor_id == monitor_id,
+                    Event.type == "monitor.down",
+                )
+                .order_by(Event.created_at, Event.id)
+            )
+        ).all()
+        return [dict(row.payload) for row in rows]
+
+
 @pytest.mark.parametrize("method", ["GET", "POST"])
 async def test_success_on_a_new_monitor(ingest: AsyncClient, method: str) -> None:
     monitor_id, token = await _new_monitor(f"success-{method.lower()}@example.com")
@@ -383,13 +436,23 @@ async def test_log_ping_is_listed_and_leaves_state(
     rows = listed.json()
     assert [row["kind"] for row in rows] == ["log", "fail", "success"]
     assert rows[0]["body"] == "still running"
-    assert set(rows[0]) == {"id", "kind", "received_at", "body", "duration_ms"}
+    assert set(rows[0]) == {
+        "id",
+        "kind",
+        "received_at",
+        "body",
+        "duration_ms",
+        "exit_code",
+    }
     assert rows[0]["duration_ms"] is None
+    assert rows[0]["exit_code"] is None
     assert "rid" not in rows[0]
     assert rows[1]["body"] is None
     assert rows[1]["duration_ms"] is None
+    assert rows[1]["exit_code"] is None
     assert rows[2]["body"] is None
     assert rows[2]["duration_ms"] is None
+    assert rows[2]["exit_code"] is None
 
     missing_get = await ingest.get(f"/ping/{token}/log")
     assert missing_get.status_code != 200
@@ -540,6 +603,10 @@ _RID_ROUTES = (
     ("GET", "/fail"),
     ("POST", "/fail"),
     ("POST", "/log"),
+    ("GET", "/0"),
+    ("POST", "/0"),
+    ("GET", "/1"),
+    ("POST", "/1"),
 )
 
 
@@ -711,3 +778,281 @@ async def test_log_stores_rid_without_changing_state(ingest: AsyncClient) -> Non
         ("log", uuid.UUID(raw), None),
     ]
     assert (await _bodies(monitor_id))[1] == ("log", "still running")
+
+
+_BAD_EXIT_CODES = ("256", "nope", "-1", "+1", "1.5", "9" * 40, "00.0")
+
+
+async def test_exit_code_zero_marks_up_and_moves_the_deadline(
+    client: AsyncClient,
+    ingest: AsyncClient,
+) -> None:
+    signed = await client.post(
+        "/v1/auth/signup",
+        json={"name": "Ada", "email": "exit-zero@example.com", "password": _PASSWORD},
+    )
+    assert signed.status_code == 201
+    created = await client.post("/v1/monitors", json={
+        "name": "Nightly backup",
+        "grace_period_seconds": 300,
+        "schedule": _INTERVAL,
+    })
+    assert created.status_code == 201
+    monitor_id = uuid.UUID(created.json()["id"])
+    token = str(created.json()["ping_token"])
+
+    started = await ingest.post(f"/ping/{token}/start")
+    assert started.status_code == 200
+    before = await _stored(monitor_id)
+    assert before["status"] == "new"
+    assert before["last_ping_at"] is None
+    assert before["next_expected_at"] is not None
+    running = await client.get(f"/v1/monitors/{monitor_id}")
+    assert running.status_code == 200
+    assert running.json()["running"] is True
+
+    done = await ingest.post(f"/ping/{token}/0", content=b"cleared")
+    assert done.status_code == 200
+    assert done.text == "ok\n"
+    assert done.headers["content-type"].startswith("text/plain")
+    after = await _stored(monitor_id)
+    assert after["status"] == "up"
+    assert after["last_ping_at"] is not None
+    assert after["next_expected_at"] is not None
+    assert before["next_expected_at"] < after["next_expected_at"]
+    rows = await _coded(monitor_id)
+    assert [(row["kind"], row["exit_code"], row["body"]) for row in rows] == [
+        ("start", None, None),
+        ("success", 0, "cleared"),
+    ]
+    closed = await client.get(f"/v1/monitors/{monitor_id}")
+    assert closed.status_code == 200
+    assert closed.json()["status"] == "up"
+    assert closed.json()["running"] is False
+
+
+async def test_exit_code_fail_closes_the_running_label(
+    client: AsyncClient,
+    ingest: AsyncClient,
+) -> None:
+    signed = await client.post(
+        "/v1/auth/signup",
+        json={"name": "Ada", "email": "exit-running@example.com", "password": _PASSWORD},
+    )
+    assert signed.status_code == 201
+    created = await client.post("/v1/monitors", json={
+        "name": "Nightly backup",
+        "grace_period_seconds": 300,
+        "schedule": _INTERVAL,
+    })
+    assert created.status_code == 201
+    monitor_id = created.json()["id"]
+    token = str(created.json()["ping_token"])
+    assert (await ingest.post(f"/ping/{token}/start")).status_code == 200
+    running = await client.get(f"/v1/monitors/{monitor_id}")
+    assert running.status_code == 200
+    assert running.json()["running"] is True
+    failed = await ingest.post(f"/ping/{token}/1")
+    assert failed.status_code == 200
+    closed = await client.get(f"/v1/monitors/{monitor_id}")
+    assert closed.status_code == 200
+    assert closed.json()["status"] == "down"
+    assert closed.json()["running"] is False
+
+
+async def test_get_exit_code_stores_no_body(ingest: AsyncClient) -> None:
+    monitor_id, token = await _new_monitor("get-exit@example.com")
+    response = await ingest.request("GET", f"/ping/{token}/1", content=b"ignore-me")
+    assert response.status_code == 200
+    assert response.text == "ok\n"
+    rows = await _coded(monitor_id)
+    assert [(row["kind"], row["exit_code"], row["body"]) for row in rows] == [
+        ("fail", 1, None),
+    ]
+    assert (await _stored(monitor_id))["status"] == "down"
+
+
+async def test_leading_zeros_store_the_integer_value(ingest: AsyncClient) -> None:
+    monitor_id, token = await _new_monitor("zeros@example.com")
+    success = await ingest.post(f"/ping/{token}/00")
+    failed = await ingest.post(f"/ping/{token}/007")
+    assert success.status_code == 200
+    assert failed.status_code == 200
+    rows = await _coded(monitor_id)
+    assert [(row["kind"], row["exit_code"]) for row in rows] == [
+        ("success", 0),
+        ("fail", 7),
+    ]
+    assert (await _stored(monitor_id))["status"] == "down"
+
+
+async def test_second_exit_code_fail_keeps_the_open_incident(ingest: AsyncClient) -> None:
+    monitor_id, token = await _new_monitor("second-one@example.com")
+    assert (await ingest.post(f"/ping/{token}")).status_code == 200
+    first = await ingest.post(f"/ping/{token}/1", content="disk full")
+    assert first.status_code == 200
+    assert first.text == "ok\n"
+    open_ids = await _open_incident_ids(monitor_id)
+    assert len(open_ids) == 1
+    before = await _stored(monitor_id)
+    assert before["status"] == "down"
+    payloads = await _down_payloads(monitor_id)
+    assert payloads == [{"from_status": "up", "body": "disk full"}]
+    assert "exit_code" not in payloads[0]
+
+    second = await ingest.post(f"/ping/{token}/1")
+    assert second.status_code == 200
+    assert second.text == "ok\n"
+    assert await _open_incident_ids(monitor_id) == open_ids
+    assert await _stored(monitor_id) == before
+    assert await _down_payloads(monitor_id) == payloads
+    rows = await _coded(monitor_id)
+    assert [(row["kind"], row["exit_code"]) for row in rows] == [
+        ("success", None),
+        ("fail", 1),
+        ("fail", 1),
+    ]
+
+
+async def test_exit_code_ping_stores_body_rid_and_duration(
+    ingest: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw = "550E8400-E29B-41D4-A716-446655440000"
+    rid = uuid.UUID(raw)
+    monkeypatch.setattr("services.ingest.main.datetime", _Clock())
+    monitor_id, token = await _new_monitor("exit-run@example.com")
+    started = await ingest.post(f"/ping/{token}/start", params={"rid": raw})
+    finished = await ingest.post(
+        f"/ping/{token}/1",
+        params={"rid": raw},
+        content="disk full",
+    )
+    assert started.status_code == 200
+    assert finished.status_code == 200
+    assert finished.text == "ok\n"
+    rows = await _coded(monitor_id)
+    assert rows[0]["kind"] == "start"
+    assert rows[0]["rid"] == rid
+    assert rows[0]["duration_ms"] is None
+    assert rows[0]["exit_code"] is None
+    assert rows[0]["body"] is None
+    assert rows[1]["kind"] == "fail"
+    assert rows[1]["rid"] == rid
+    assert rows[1]["duration_ms"] == 2001
+    assert rows[1]["exit_code"] == 1
+    assert rows[1]["body"] == "disk full"
+    assert (await _stored(monitor_id))["status"] == "down"
+    payloads = await _down_payloads(monitor_id)
+    assert payloads == [{"from_status": "new", "body": "disk full"}]
+    assert "exit_code" not in payloads[0]
+    assert "duration_ms" not in payloads[0]
+    assert "rid" not in payloads[0]
+
+
+async def test_plain_fail_stores_a_null_exit_code(ingest: AsyncClient) -> None:
+    monitor_id, token = await _new_monitor("plain-fail@example.com")
+    response = await ingest.post(f"/ping/{token}/fail", content="disk full")
+    assert response.status_code == 200
+    assert response.text == "ok\n"
+    rows = await _coded(monitor_id)
+    assert [(row["kind"], row["exit_code"], row["body"]) for row in rows] == [
+        ("fail", None, "disk full"),
+    ]
+
+
+async def test_named_routes_are_not_exit_codes(ingest: AsyncClient) -> None:
+    monitor_id, token = await _new_monitor("named-routes@example.com")
+    assert (await ingest.get(f"/ping/{token}/start")).status_code == 200
+    assert (await ingest.post(f"/ping/{token}/fail")).status_code == 200
+    logged = await ingest.post(f"/ping/{token}/log", content="note")
+    assert logged.status_code == 200
+    missing = await ingest.get(f"/ping/{token}/log")
+    assert missing.status_code == 405
+    assert missing.text != "Invalid exit code\n"
+    assert await _ping_count(monitor_id) == 3
+    rows = await _coded(monitor_id)
+    assert [(row["kind"], row["exit_code"]) for row in rows] == [
+        ("start", None),
+        ("fail", None),
+        ("log", None),
+    ]
+
+
+async def test_bad_exit_code_records_nothing_and_does_not_read_the_monitor(
+    ingest: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monitor_id, token = await _new_monitor("bad-code@example.com")
+    assert (await ingest.post(f"/ping/{token}")).status_code == 200
+    assert (await ingest.post(f"/ping/{token}/start")).status_code == 200
+    before = await _stored(monitor_id)
+    pings = await _coded(monitor_id)
+    events = await _event_types(monitor_id)
+    ingest_app.state.limiter = PingRateLimiter(per_minute=60, burst=200)
+
+    def fail_open(*args: object, **kwargs: object) -> None:
+        raise AssertionError("invalid exit code opened a database session")
+
+    monkeypatch.setattr("services.ingest.main.session_factory", fail_open)
+    for code in _BAD_EXIT_CODES:
+        response = await ingest.post(
+            f"/ping/{token}/{code}",
+            params=[("rid", "nope")],
+            content=b"secret-body",
+        )
+        assert response.status_code == 400
+        assert response.text == "Invalid exit code\n"
+        assert response.headers["content-type"].startswith("text/plain")
+        assert "secret-body" not in response.text
+        assert token not in response.text
+    for method in ("GET", "POST"):
+        empty = await ingest.request(
+            method,
+            f"/ping/{token}/",
+            params=[("rid", "nope")],
+            content=b"secret-body",
+        )
+        assert empty.status_code == 400
+        assert empty.text == "Invalid exit code\n"
+        assert "secret-body" not in empty.text
+    unknown = await ingest.post("/ping/not-a-real-ping-token-0123456789/256")
+    assert unknown.status_code == 400
+    assert unknown.text == "Invalid exit code\n"
+
+    monkeypatch.undo()
+    assert await _stored(monitor_id) == before
+    assert await _coded(monitor_id) == pings
+    assert await _event_types(monitor_id) == events
+
+
+async def test_invalid_exit_code_is_checked_after_the_rate_limit(
+    ingest: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monitor_id, token = await _new_monitor("code-flood@example.com")
+    assert (await ingest.post(f"/ping/{token}")).status_code == 200
+    before = await _stored(monitor_id)
+    count = await _ping_count(monitor_id)
+    ingest_app.state.limiter = PingRateLimiter(per_minute=60, burst=1)
+
+    def fail_open(*args: object, **kwargs: object) -> None:
+        raise AssertionError("invalid exit code opened a database session")
+
+    monkeypatch.setattr("services.ingest.main.session_factory", fail_open)
+    rejected = await ingest.post(
+        f"/ping/{token}/nope",
+        params=[("rid", "nope")],
+        content=b"secret-body",
+    )
+    limited = await ingest.get(f"/ping/{token}/1", params=[("rid", "")])
+    assert rejected.status_code == 400
+    assert rejected.text == "Invalid exit code\n"
+    assert "secret-body" not in rejected.text
+    assert limited.status_code == 429
+    assert limited.text == "Too many pings\n"
+    assert limited.headers["content-type"].startswith("text/plain")
+
+    monkeypatch.undo()
+    assert await _stored(monitor_id) == before
+    assert await _ping_count(monitor_id) == count

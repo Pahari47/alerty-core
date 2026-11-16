@@ -124,6 +124,7 @@ class PingResponse(BaseModel):
     received_at: datetime
     body: str | None
     duration_ms: int | None
+    exit_code: int | None
 
 
 class IncidentResponse(BaseModel):
@@ -139,6 +140,7 @@ def to_ping_response(ping: Ping) -> PingResponse:
         received_at=ping.received_at,
         body=ping.body,
         duration_ms=ping.duration_ms,
+        exit_code=ping.exit_code,
     )
 
 
