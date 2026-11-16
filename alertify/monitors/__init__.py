@@ -2,6 +2,7 @@
 
 from alertify.monitors.channels import (
     channel_ids_by_monitor,
+    channels_for_alert,
     list_monitor_channel_ids,
     replace_monitor_channels,
 )
@@ -41,6 +42,7 @@ __all__ = [
     "ScheduleError",
     "change_monitor_status",
     "channel_ids_by_monitor",
+    "channels_for_alert",
     "create_monitor",
     "delete_monitor",
     "get_monitor",

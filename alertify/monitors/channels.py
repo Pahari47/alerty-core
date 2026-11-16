@@ -60,6 +60,39 @@ async def replace_monitor_channels(
     return monitor
 
 
+async def channels_for_alert(
+    session: AsyncSession,
+    workspace_id: uuid.UUID,
+    monitor_id: uuid.UUID,
+) -> list[Channel]:
+    """Enabled channels that should receive this monitor's next alert.
+
+    Read when the notification rows are inserted. A set that was never
+    replaced is every enabled channel in the workspace, including one created
+    after the monitor. After a replace, only a stored channel that is still
+    enabled is returned. Ordered by channel created_at then id.
+    """
+    monitor = await get_monitor(session, workspace_id, monitor_id)
+    if monitor.channels_customized:
+        statement = (
+            select(Channel)
+            .join(MonitorChannel, MonitorChannel.channel_id == Channel.id)
+            .where(
+                MonitorChannel.monitor_id == monitor.id,
+                MonitorChannel.workspace_id == workspace_id,
+                Channel.workspace_id == workspace_id,
+                Channel.enabled.is_(True),
+            )
+        )
+    else:
+        statement = select(Channel).where(
+            Channel.workspace_id == workspace_id,
+            Channel.enabled.is_(True),
+        )
+    statement = statement.order_by(Channel.created_at, Channel.id)
+    return list(await session.scalars(statement))
+
+
 async def list_monitor_channel_ids(
     session: AsyncSession,
     workspace_id: uuid.UUID,

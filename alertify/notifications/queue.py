@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from alertify.db.models.delivery import Channel, Event, Notification, NotificationAttempt
 from alertify.db.models.enums import EventType, NotificationAttemptStatus, NotificationStatus
 from alertify.db.models.monitoring import Monitor
+from alertify.monitors.channels import channels_for_alert
 from alertify.notifications.errors import DeliveryError
 from alertify.notifications.message import AlertMessage
 
@@ -28,9 +29,11 @@ _BACKOFF_CAP_SECONDS = 960
 async def enqueue_one(session: AsyncSession, now: datetime) -> Event | None:
     """Lock one unprocessed down or recovered event and insert its notifications.
 
-    Enabled channels in that event's workspace each get one pending row.
-    An event with none is marked processed and returned. Returns None when
-    nothing is waiting. Does not select an event that already has notifications.
+    The monitor's channel set is read now. A set that was never replaced
+    alerts every enabled channel in that workspace. After a replace, only a
+    stored channel that is still enabled gets a pending row. An event with
+    none is marked processed and returned. Returns None when nothing is
+    waiting. Does not select an event that already has notifications.
     """
     moment = _require_aware(now)
     already_queued = (
@@ -53,16 +56,7 @@ async def enqueue_one(session: AsyncSession, now: datetime) -> Event | None:
     )
     if event is None:
         return None
-    channels = (
-        await session.scalars(
-            select(Channel)
-            .where(
-                Channel.workspace_id == event.workspace_id,
-                Channel.enabled.is_(True),
-            )
-            .order_by(Channel.created_at, Channel.id)
-        )
-    ).all()
+    channels = await channels_for_alert(session, event.workspace_id, event.monitor_id)
     if not channels:
         event.processed_at = moment
         await session.flush()

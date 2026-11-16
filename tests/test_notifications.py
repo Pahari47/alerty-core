@@ -12,11 +12,12 @@ import pytest
 from sqlalchemy import func, select
 
 from alertify.auth.service import signup
+from alertify.channels import delete_channel
 from alertify.config import settings
 from alertify.db.models.delivery import Channel, Event, Notification, NotificationAttempt
 from alertify.db.models.monitoring import Monitor
 from alertify.db.session import session_factory
-from alertify.monitors import create_monitor
+from alertify.monitors import create_monitor, replace_monitor_channels
 from alertify.monitors.status import mark_monitor_down, mark_paused, mark_resumed, mark_succeeded
 from alertify.notifications import DeliveryError, deliver_one, enqueue_one, send
 from alertify.notifications.message import AlertMessage
@@ -905,3 +906,194 @@ async def test_pause_resume_and_ping_are_not_enqueued() -> None:
     async with session_factory() as session:
         count = await session.scalar(select(func.count()).select_from(Notification))
     assert int(count or 0) == 0
+
+
+async def _select(prepared: dict[str, Any], channel_ids: list[uuid.UUID]) -> None:
+    async with session_factory() as session:
+        await replace_monitor_channels(
+            session,
+            prepared["workspace_id"],
+            prepared["monitor_id"],
+            channel_ids,
+        )
+        await session.commit()
+
+
+async def _recover(monitor_id: uuid.UUID) -> uuid.UUID:
+    async with session_factory() as session:
+        monitor = await session.get(Monitor, monitor_id)
+        assert monitor is not None
+        await mark_succeeded(session, monitor, _LATER)
+        await session.commit()
+    async with session_factory() as session:
+        event = await session.scalar(
+            select(Event).where(
+                Event.monitor_id == monitor_id,
+                Event.type == "monitor.recovered",
+            )
+        )
+        assert event is not None
+        return event.id
+
+
+async def _notification_count(channel_id: uuid.UUID) -> int:
+    async with session_factory() as session:
+        count = await session.scalar(
+            select(func.count()).select_from(Notification).where(Notification.channel_id == channel_id)
+        )
+        return int(count or 0)
+
+
+async def test_down_and_recovery_notify_only_the_selected_channel() -> None:
+    prepared = await _down(
+        "selected@example.com",
+        channels=[
+            ("slack", _slack_config(), True),
+            ("webhook", _webhook_config(), True),
+        ],
+    )
+    chosen = prepared["channels"][0]["id"]
+    quiet = prepared["channels"][1]["id"]
+    await _select(prepared, [chosen])
+
+    assert await _enqueue(_NOW) == prepared["event_id"]
+    assert await _enqueue(_NOW) is None
+    down = await _state(prepared["event_id"])
+    assert down["processed_at"] is None
+    assert [note["channel_id"] for note in down["notifications"]] == [chosen]
+    assert down["notifications"][0]["workspace_id"] == prepared["workspace_id"]
+    async with session_factory() as session:
+        event = await session.get(Event, prepared["event_id"])
+        assert event is not None
+        assert event.payload == {"from_status": "new"}
+
+    recovered_id = await _recover(prepared["monitor_id"])
+    assert await _enqueue(_LATER) == recovered_id
+    assert await _enqueue(_LATER) is None
+    recovered = await _state(recovered_id)
+    assert recovered["processed_at"] is None
+    assert [note["channel_id"] for note in recovered["notifications"]] == [chosen]
+    assert recovered["notifications"][0]["id"] != down["notifications"][0]["id"]
+    assert recovered["notifications"][0]["workspace_id"] == prepared["workspace_id"]
+    assert await _notification_count(quiet) == 0
+    assert await _notification_count(chosen) == 2
+
+
+async def test_empty_channel_set_records_the_event_and_sends_nothing() -> None:
+    prepared = await _down(
+        "empty-set@example.com",
+        channels=[
+            ("slack", _slack_config(), True),
+            ("webhook", _webhook_config(), True),
+        ],
+    )
+    await _select(prepared, [])
+    assert await _enqueue(_NOW) == prepared["event_id"]
+    state = await _state(prepared["event_id"])
+    assert state["type"] == "monitor.down"
+    assert state["notifications"] == []
+    assert state["processed_at"] == _NOW
+    assert await _notification_count(prepared["channels"][0]["id"]) == 0
+    assert await _notification_count(prepared["channels"][1]["id"]) == 0
+    async with session_factory() as session:
+        monitor = await session.get(Monitor, prepared["monitor_id"])
+        assert monitor is not None
+        assert monitor.channels_customized is True
+
+
+async def test_unreplaced_monitor_alerts_a_channel_created_later() -> None:
+    prepared = await _down(
+        "created-later@example.com",
+        channels=[("slack", _slack_config(), True)],
+    )
+    async with session_factory() as session:
+        monitor = await session.get(Monitor, prepared["monitor_id"])
+        assert monitor is not None
+        assert monitor.channels_customized is False
+        later = Channel(
+            workspace_id=prepared["workspace_id"],
+            name="Later",
+            type="webhook",
+            config=_webhook_config(),
+            enabled=True,
+        )
+        session.add(later)
+        await session.commit()
+        later_id = later.id
+
+    assert await _enqueue(_NOW) == prepared["event_id"]
+    state = await _state(prepared["event_id"])
+    assert state["processed_at"] is None
+    assert {note["channel_id"] for note in state["notifications"]} == {
+        prepared["channels"][0]["id"],
+        later_id,
+    }
+    assert {note["workspace_id"] for note in state["notifications"]} == {prepared["workspace_id"]}
+    assert await _enqueue(_NOW) is None
+    assert len((await _state(prepared["event_id"]))["notifications"]) == 2
+
+
+async def test_disabled_stored_channel_is_skipped_until_enabled() -> None:
+    prepared = await _down(
+        "stored-disabled@example.com",
+        channels=[
+            ("slack", _slack_config(), True),
+            ("webhook", _webhook_config(), True),
+        ],
+    )
+    kept = prepared["channels"][0]["id"]
+    paused = prepared["channels"][1]["id"]
+    await _select(prepared, [kept, paused])
+    async with session_factory() as session:
+        channel = await session.get(Channel, paused)
+        assert channel is not None
+        channel.enabled = False
+        await session.commit()
+
+    assert await _enqueue(_NOW) == prepared["event_id"]
+    down = await _state(prepared["event_id"])
+    assert [note["channel_id"] for note in down["notifications"]] == [kept]
+    assert await _notification_count(paused) == 0
+
+    async with session_factory() as session:
+        channel = await session.get(Channel, paused)
+        assert channel is not None
+        channel.enabled = True
+        await session.commit()
+    recovered_id = await _recover(prepared["monitor_id"])
+    assert await _enqueue(_LATER) == recovered_id
+    recovered = await _state(recovered_id)
+    assert {note["channel_id"] for note in recovered["notifications"]} == {kept, paused}
+    assert await _notification_count(paused) == 1
+
+
+async def test_removed_channel_is_skipped() -> None:
+    prepared = await _down(
+        "removed-channel@example.com",
+        channels=[
+            ("slack", _slack_config(), True),
+            ("webhook", _webhook_config(), True),
+            ("email", {"to": "ada@example.com"}, True),
+        ],
+    )
+    chosen = prepared["channels"][0]["id"]
+    removed = prepared["channels"][1]["id"]
+    unselected = prepared["channels"][2]["id"]
+    await _select(prepared, [chosen, removed])
+    async with session_factory() as session:
+        await delete_channel(session, prepared["workspace_id"], removed)
+        monitor = await session.get(Monitor, prepared["monitor_id"])
+        assert monitor is not None
+        assert monitor.channels_customized is True
+        await session.commit()
+
+    assert await _enqueue(_NOW) == prepared["event_id"]
+    state = await _state(prepared["event_id"])
+    assert [note["channel_id"] for note in state["notifications"]] == [chosen]
+    assert state["notifications"][0]["workspace_id"] == prepared["workspace_id"]
+    assert await _notification_count(removed) == 0
+    assert await _notification_count(unselected) == 0
+    async with session_factory() as session:
+        monitor = await session.get(Monitor, prepared["monitor_id"])
+        assert monitor is not None
+        assert monitor.channels_customized is True
