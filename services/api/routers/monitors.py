@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from alertify.auth.service import AuthContext
+from alertify.badges import links_for_monitors
 from alertify.db.models.monitoring import Monitor
 from alertify.incidents import list_incidents
 from alertify.monitors import (
@@ -96,7 +97,11 @@ async def list_monitors_route(
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
     channel_ids = await channel_ids_by_monitor(session, monitors)
-    return [to_monitor_response(monitor, channel_ids[monitor.id]) for monitor in monitors]
+    links = await links_for_monitors(session, monitors)
+    return [
+        to_monitor_response(monitor, channel_ids[monitor.id], links[monitor.id])
+        for monitor in monitors
+    ]
 
 
 @router.get("/{monitor_id}/pings", response_model=list[PingResponse])
@@ -245,7 +250,8 @@ async def _monitor_response(
     monitor: Monitor,
 ) -> MonitorResponse:
     channel_ids = await list_monitor_channel_ids(session, workspace_id, monitor.id)
-    return to_monitor_response(monitor, channel_ids)
+    links = await links_for_monitors(session, [monitor])
+    return to_monitor_response(monitor, channel_ids, links[monitor.id])
 
 
 def _updates(body: MonitorUpdateRequest) -> dict[str, object]:

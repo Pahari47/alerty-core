@@ -1,4 +1,4 @@
-"""Projects, heartbeat monitors, pings, and incidents."""
+"""Projects, heartbeat monitors, badges, pings, and incidents."""
 
 import uuid
 from datetime import datetime
@@ -27,6 +27,7 @@ from alertify.db.base import (
     workspace_fk,
 )
 from alertify.db.models.enums import (
+    BadgeKind,
     CheckType,
     MonitorStatus,
     PingKind,
@@ -38,6 +39,14 @@ from alertify.db.models.enums import (
 
 _DUE_STATUSES = ", ".join(
     f"'{status.value}'" for status in (MonitorStatus.NEW, MonitorStatus.UP)
+)
+
+# One owner column, matching kind. The other two stay null.
+_BADGE_SHAPE = (
+    "(kind = 'monitor' AND monitor_id IS NOT NULL AND project_id IS NULL AND tag IS NULL) "
+    "OR (kind = 'project' AND project_id IS NOT NULL AND monitor_id IS NULL AND tag IS NULL) "
+    "OR (kind = 'tag' AND monitor_id IS NULL AND project_id IS NULL "
+    "AND tag IS NOT NULL AND tag = btrim(tag) AND char_length(tag) > 0)"
 )
 
 # One shape: a fixed interval, or a cron expression in an IANA timezone.
@@ -245,5 +254,66 @@ class Incident(Base):
     )
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = created_at_column()
+    updated_at: Mapped[datetime] = updated_at_column()
+
+
+class Badge(Base):
+    """Public status token for one monitor, one project, or one tag.
+
+    The token is not the monitor id and not the ping token. Deleting a
+    monitor or a project deletes its badge. A tag badge stays when no
+    monitor still carries that tag.
+    """
+
+    __tablename__ = "badges"
+    __table_args__ = (
+        values_in("kind", BadgeKind, "kind"),
+        CheckConstraint(
+            "token = btrim(token) AND char_length(token) >= 32",
+            name="token_secret",
+        ),
+        CheckConstraint(_BADGE_SHAPE, name="shape"),
+        Index(
+            "uq_badges_monitor_id",
+            "monitor_id",
+            unique=True,
+            postgresql_where=text("monitor_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_badges_project_id",
+            "project_id",
+            unique=True,
+            postgresql_where=text("project_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_badges_workspace_id_tag",
+            "workspace_id",
+            "tag",
+            unique=True,
+            postgresql_where=text("tag IS NOT NULL"),
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    workspace_id: Mapped[uuid.UUID] = workspace_fk()
+    token: Mapped[str] = mapped_column(
+        String(128),
+        nullable=False,
+        unique=True,
+        comment="Random secret in the badge URL. Not the monitor id and not the ping token.",
+    )
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    monitor_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("monitors.id", ondelete="CASCADE"),
+        nullable=True,
+    )
+    project_id: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=True,
+    )
+    tag: Mapped[str | None] = mapped_column(String(32), nullable=True)
     created_at: Mapped[datetime] = created_at_column()
     updated_at: Mapped[datetime] = updated_at_column()

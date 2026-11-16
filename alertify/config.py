@@ -29,6 +29,7 @@ class Settings(BaseSettings):
     # Unused. ID-token verification does not need a client secret.
     google_client_secret: str = ""
     ping_base_url: str = "http://localhost:8001/ping"
+    badge_base_url: str = "http://localhost:8000/badge"
     ping_rate_limit_per_minute: int = Field(default=60, gt=0)
     ping_rate_limit_burst: int = Field(default=10, gt=0)
     worker_poll_seconds: int = Field(default=60, gt=0)

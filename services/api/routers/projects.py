@@ -7,6 +7,8 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from alertify.auth.service import AuthContext
+from alertify.badges import tokens_for_projects
+from alertify.db.models.monitoring import Project
 from alertify.projects import (
     InvalidProject,
     ProjectNotFound,
@@ -35,10 +37,11 @@ async def create_project_route(
 ) -> ProjectResponse:
     try:
         project = await create_project(session, context.workspace.id, body.name)
+        response = await _project_response(session, project)
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
     await session.commit()
-    return to_project_response(project)
+    return response
 
 
 @router.get("", response_model=list[ProjectResponse])
@@ -47,7 +50,8 @@ async def list_projects_route(
     session: AsyncSession = Depends(get_session),
 ) -> list[ProjectResponse]:
     projects = await list_projects(session, context.workspace.id)
-    return [to_project_response(project) for project in projects]
+    tokens = await tokens_for_projects(session, projects)
+    return [to_project_response(project, tokens[project.id]) for project in projects]
 
 
 @router.patch("/{project_id}", response_model=ProjectResponse)
@@ -64,10 +68,11 @@ async def rename_project_route(
             project_id,
             body.name,
         )
+        response = await _project_response(session, project)
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
     await session.commit()
-    return to_project_response(project)
+    return response
 
 
 @router.delete("/{project_id}", status_code=204)
@@ -82,6 +87,11 @@ async def delete_project_route(
         _raise_domain(exc)
     await session.commit()
     return Response(status_code=204)
+
+
+async def _project_response(session: AsyncSession, project: Project) -> ProjectResponse:
+    tokens = await tokens_for_projects(session, [project])
+    return to_project_response(project, tokens[project.id])
 
 
 def _raise_domain(exc: Exception) -> NoReturn:

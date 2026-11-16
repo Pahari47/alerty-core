@@ -36,6 +36,9 @@ erDiagram
     channels ||--o{ notifications : channel_id
     workspaces ||--o{ notification_attempts : workspace_id
     notifications ||--o{ notification_attempts : notification_id
+    workspaces ||--o{ badges : workspace_id
+    monitors |o--o{ badges : monitor_id
+    projects |o--o{ badges : project_id
 
     plans {
         uuid id PK
@@ -181,6 +184,17 @@ erDiagram
         timestamptz created_at
         timestamptz updated_at
     }
+    badges {
+        uuid id PK
+        uuid workspace_id FK
+        string token UK
+        string kind
+        uuid monitor_id FK "nullable"
+        uuid project_id FK "nullable"
+        string tag "nullable"
+        timestamptz created_at
+        timestamptz updated_at
+    }
 ```
 
 ## Indexes
@@ -235,3 +249,9 @@ erDiagram
 | notification_attempts | `uq_notification_attempts_notification_id_attempt_number` | notification_id, attempt_number | unique |
 | notification_attempts | `ix_notification_attempts_notification_id` | notification_id |  |
 | notification_attempts | `ix_notification_attempts_workspace_id` | workspace_id |  |
+| badges | `pk_badges` | id | primary key |
+| badges | `uq_badges_token` | token | unique |
+| badges | `ix_badges_workspace_id` | workspace_id |  |
+| badges | `uq_badges_monitor_id` | monitor_id | unique, partial: monitor_id IS NOT NULL |
+| badges | `uq_badges_project_id` | project_id | unique, partial: project_id IS NOT NULL |
+| badges | `uq_badges_workspace_id_tag` | workspace_id, tag | unique, partial: tag IS NOT NULL |

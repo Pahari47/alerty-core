@@ -29,6 +29,7 @@ _TABLE_ORDER = (
     "events",
     "notifications",
     "notification_attempts",
+    "badges",
 )
 
 

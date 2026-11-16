@@ -6,9 +6,11 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field
 
+from alertify.badges import MonitorBadgeLink
 from alertify.config import settings
 from alertify.db.models.enums import ScheduleType
 from alertify.db.models.monitoring import Incident, Monitor, Ping
+from services.api.badge_drawing import badge_url_for
 
 _SECONDS_PER_HOUR = 3600
 _SECONDS_PER_MINUTE = 60
@@ -52,6 +54,11 @@ ScheduleResponse = Annotated[
 ]
 
 
+class TagBadgeResponse(BaseModel):
+    tag: str
+    badge_url: str
+
+
 class MonitorResponse(BaseModel):
     id: uuid.UUID
     name: str
@@ -68,9 +75,16 @@ class MonitorResponse(BaseModel):
     updated_at: datetime
     channels_customized: bool
     channel_ids: list[uuid.UUID]
+    badge_token: str
+    badge_url: str
+    tag_badges: list[TagBadgeResponse]
 
 
-def to_monitor_response(monitor: Monitor, channel_ids: list[uuid.UUID]) -> MonitorResponse:
+def to_monitor_response(
+    monitor: Monitor,
+    channel_ids: list[uuid.UUID],
+    link: MonitorBadgeLink,
+) -> MonitorResponse:
     """A monitor that has never had its set replaced reports no channel ids."""
     stored = list(channel_ids) if monitor.channels_customized else []
     return MonitorResponse(
@@ -89,6 +103,12 @@ def to_monitor_response(monitor: Monitor, channel_ids: list[uuid.UUID]) -> Monit
         updated_at=monitor.updated_at,
         channels_customized=monitor.channels_customized,
         channel_ids=stored,
+        badge_token=link.token,
+        badge_url=badge_url_for(link.token),
+        tag_badges=[
+            TagBadgeResponse(tag=item.tag, badge_url=badge_url_for(item.token))
+            for item in link.tag_badges
+        ],
     )
 
 

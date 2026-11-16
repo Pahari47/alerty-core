@@ -7,13 +7,21 @@ import uuid
 from httpx import AsyncClient
 from sqlalchemy import func, select
 
+from alertify.config import settings
 from alertify.db.models.monitoring import Monitor, Project
 from alertify.db.session import session_factory
 from tests.conftest import _open_client
 
 _PASSWORD = "correct-horse"
-_KEYS = {"id", "name", "created_at", "updated_at"}
+_KEYS = {"id", "name", "created_at", "updated_at", "badge_token", "badge_url"}
 _INTERVAL = {"type": "interval", "every": 30, "unit": "minutes"}
+
+
+def _badge_url(token: str) -> str:
+    base = settings.badge_base_url
+    if base.endswith("/"):
+        base = base[:-1]
+    return f"{base}/{token}"
 
 
 def _monitor(**overrides: object) -> dict[str, object]:
@@ -56,6 +64,10 @@ async def test_create_list_rename_and_delete(client: AsyncClient) -> None:
     bodies = [response.json() for response in created]
     for body in bodies:
         assert set(body) == _KEYS
+        assert isinstance(body["badge_token"], str)
+        assert len(body["badge_token"]) >= 32
+        assert body["badge_url"] == _badge_url(body["badge_token"])
+        assert "?" not in body["badge_url"]
     assert bodies[0]["name"] == "Bravo"
     bravo_id, alpha_id, same_a, same_b = (body["id"] for body in bodies)
 

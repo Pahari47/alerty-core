@@ -42,6 +42,9 @@ _RESPONSE_KEYS = {
     "updated_at",
     "channels_customized",
     "channel_ids",
+    "badge_token",
+    "badge_url",
+    "tag_badges",
 }
 
 
@@ -142,18 +145,42 @@ async def _set_channel_created_at(channel_id: uuid.UUID, when: datetime) -> None
         await session.commit()
 
 
-def _ping_url(token: str) -> str:
-    base = settings.ping_base_url
+def _join_url(base: str, token: str) -> str:
     if base.endswith("/"):
         base = base[:-1]
     return f"{base}/{token}"
+
+
+def _ping_url(token: str) -> str:
+    return _join_url(settings.ping_base_url, token)
+
+
+def _badge_url(token: str) -> str:
+    return _join_url(settings.badge_base_url, token)
 
 
 def _assert_monitor_body(body: dict[str, object]) -> None:
     assert set(body) == _RESPONSE_KEYS
     assert isinstance(body["ping_token"], str)
     assert len(body["ping_token"]) >= 32
-    assert body["ping_url"] == _ping_url(body["ping_token"])
+    assert body["ping_url"] == _ping_url(str(body["ping_token"]))
+    assert isinstance(body["badge_token"], str)
+    assert len(str(body["badge_token"])) >= 32
+    assert body["badge_token"] != body["ping_token"]
+    assert body["badge_token"] != body["id"]
+    assert body["badge_url"] == _badge_url(str(body["badge_token"]))
+    assert "?" not in str(body["badge_url"])
+    tag_badges = body["tag_badges"]
+    assert isinstance(tag_badges, list)
+    assert [item["tag"] for item in tag_badges] == body["tags"]
+    for item in tag_badges:
+        assert set(item) == {"tag", "badge_url"}
+        url = str(item["badge_url"])
+        token = url.rsplit("/", 1)[-1]
+        assert len(token) >= 32
+        assert token != body["ping_token"]
+        assert url == _badge_url(token)
+        assert "?" not in url
     created = datetime.fromisoformat(str(body["created_at"]))
     updated = datetime.fromisoformat(str(body["updated_at"]))
     assert created.tzinfo is not None
@@ -741,7 +768,8 @@ async def test_missing_cookie_is_unauthorized() -> None:
 
 
 async def test_ping_token_collision_retries(monkeypatch: pytest.MonkeyPatch) -> None:
-    issued = iter(["a" * 43, "a" * 43, "b" * 43])
+    # Ping token, its badge, the colliding ping, the retried ping, the second badge.
+    issued = iter(["a" * 43, "c" * 43, "a" * 43, "b" * 43, "d" * 43])
 
     def token_urlsafe(nbytes: int) -> str:
         assert nbytes == 32

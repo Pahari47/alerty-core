@@ -13,6 +13,7 @@ from sqlalchemy import any_, literal, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from alertify.badges import ensure_monitor_badge, ensure_tag_badges
 from alertify.db.models.enums import CheckType, MonitorStatus, ScheduleType
 from alertify.db.models.monitoring import Monitor, Project
 from alertify.monitors.errors import InvalidMonitor, MonitorNotFound, ProjectNotFound
@@ -53,9 +54,11 @@ async def create_monitor(
     schedule: object,
     now: datetime,
 ) -> Monitor:
-    """Insert a heartbeat monitor. An interval waits for the first ping.
+    """Insert a heartbeat monitor and its badge. An interval waits for the first ping.
 
     The workspace plan is checked for capacity, then for the schedule.
+    Each tag gets a badge when that workspace does not have one yet.
+    Status stays new and no event is written.
     """
     cleaned_name = _require_name(name)
     cleaned_tags = _normalize_tags(tags)
@@ -84,6 +87,10 @@ async def create_monitor(
     else:
         monitor.next_expected_at = None
     await _insert_with_unique_token(session, monitor)
+    await session.refresh(monitor)
+    tags = list(monitor.tags)
+    await ensure_monitor_badge(session, monitor)
+    await ensure_tag_badges(session, monitor.workspace_id, tags)
     await session.refresh(monitor)
     return monitor
 
@@ -143,6 +150,8 @@ async def update_monitor(
     ``project_id=None`` clears the project. Status is left unchanged. A paused
     monitor keeps ``next_expected_at`` null when its schedule or grace changes.
     A schedule is checked against the plan only when the stored schedule changes.
+    Saving tags creates a badge for each tag that does not have one yet.
+    Status is not changed and no event is written here.
     """
     monitor = await get_monitor(session, workspace_id, monitor_id)
     new_name = _UNSET if isinstance(name, _UnsetType) else _require_name(name)
@@ -174,6 +183,8 @@ async def update_monitor(
         monitor.next_expected_at = _deadline_after_schedule_change(monitor, now)
 
     await session.flush()
+    if isinstance(new_tags, list):
+        await ensure_tag_badges(session, monitor.workspace_id, new_tags)
     await session.refresh(monitor)
     return monitor
 
@@ -183,7 +194,7 @@ async def delete_monitor(
     workspace_id: uuid.UUID,
     monitor_id: uuid.UUID,
 ) -> None:
-    """Delete the monitor. Pings, incidents, events, and channel rows cascade."""
+    """Delete the monitor. Pings, incidents, events, channel rows, and its badge cascade."""
     monitor = await get_monitor(session, workspace_id, monitor_id)
     await session.delete(monitor)
     await session.flush()

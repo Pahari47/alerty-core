@@ -9,6 +9,7 @@ import uuid
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from alertify.badges import ensure_project_badge
 from alertify.db.models.monitoring import Project
 from alertify.projects.errors import InvalidProject, ProjectNotFound
 
@@ -20,10 +21,12 @@ async def create_project(
     workspace_id: uuid.UUID,
     name: str,
 ) -> Project:
-    """Insert a project. Duplicate names in one workspace are allowed."""
+    """Insert a project and its badge. Duplicate names in one workspace are allowed."""
     project = Project(workspace_id=workspace_id, name=_require_name(name))
     session.add(project)
     await session.flush()
+    await session.refresh(project)
+    await ensure_project_badge(session, project)
     await session.refresh(project)
     return project
 
@@ -60,7 +63,7 @@ async def delete_project(
     workspace_id: uuid.UUID,
     project_id: uuid.UUID,
 ) -> None:
-    """Delete the project. Monitors stay, ungrouped by the foreign key."""
+    """Delete the project and its badge. Monitors stay, ungrouped by the foreign key."""
     project = await _get_project(session, workspace_id, project_id)
     await session.delete(project)
     await session.flush()

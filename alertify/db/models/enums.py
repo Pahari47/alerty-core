@@ -26,6 +26,12 @@ class MonitorStatus(StrEnum):
     PAUSED = "paused"
 
 
+class BadgeKind(StrEnum):
+    MONITOR = "monitor"
+    PROJECT = "project"
+    TAG = "tag"
+
+
 class PingKind(StrEnum):
     SUCCESS = "success"
     START = "start"
