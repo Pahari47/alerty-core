@@ -63,6 +63,7 @@ class MonitorResponse(BaseModel):
     id: uuid.UUID
     name: str
     status: str
+    running: bool
     project_id: uuid.UUID | None
     tags: list[str]
     grace_period_seconds: int
@@ -84,13 +85,18 @@ def to_monitor_response(
     monitor: Monitor,
     channel_ids: list[uuid.UUID],
     link: MonitorBadgeLink,
+    running: bool,
 ) -> MonitorResponse:
-    """A monitor that has never had its set replaced reports no channel ids."""
+    """A monitor that has never had its set replaced reports no channel ids.
+
+    ``running`` is supplied by the caller. It is not a column on the monitor.
+    """
     stored = list(channel_ids) if monitor.channels_customized else []
     return MonitorResponse(
         id=monitor.id,
         name=monitor.name,
         status=monitor.status,
+        running=running,
         project_id=monitor.project_id,
         tags=list(monitor.tags),
         grace_period_seconds=monitor.grace_period_seconds,

@@ -12,6 +12,7 @@ from alertify.monitors.errors import (
     MonitorNotFound,
     ProjectNotFound,
 )
+from alertify.monitors.running import running_by_monitor
 from alertify.monitors.schedule import (
     CronSchedule,
     IntervalSchedule,
@@ -55,6 +56,7 @@ __all__ = [
     "pause_monitor",
     "replace_monitor_channels",
     "resume_monitor",
+    "running_by_monitor",
     "update_monitor",
     "validate_grace",
 ]

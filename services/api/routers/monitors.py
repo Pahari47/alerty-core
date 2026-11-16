@@ -26,6 +26,7 @@ from alertify.monitors import (
     pause_monitor,
     replace_monitor_channels,
     resume_monitor,
+    running_by_monitor,
     update_monitor,
 )
 from alertify.pings import list_pings
@@ -75,7 +76,7 @@ async def create_monitor_route(
         )
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
-    response = await _monitor_response(session, context.workspace.id, monitor)
+    response = await _monitor_response(session, context.workspace.id, monitor, now)
     await session.commit()
     return response
 
@@ -87,6 +88,7 @@ async def list_monitors_route(
     context: AuthContext = Depends(get_workspace_context),
     session: AsyncSession = Depends(get_session),
 ) -> list[MonitorResponse]:
+    now = datetime.now(timezone.utc)
     try:
         monitors = await list_monitors(
             session,
@@ -98,8 +100,14 @@ async def list_monitors_route(
         _raise_domain(exc)
     channel_ids = await channel_ids_by_monitor(session, monitors)
     links = await links_for_monitors(session, monitors)
+    running = await running_by_monitor(session, context.workspace.id, monitors, now)
     return [
-        to_monitor_response(monitor, channel_ids[monitor.id], links[monitor.id])
+        to_monitor_response(
+            monitor,
+            channel_ids[monitor.id],
+            links[monitor.id],
+            running[monitor.id],
+        )
         for monitor in monitors
     ]
 
@@ -137,11 +145,12 @@ async def get_monitor_route(
     context: AuthContext = Depends(get_workspace_context),
     session: AsyncSession = Depends(get_session),
 ) -> MonitorResponse:
+    now = datetime.now(timezone.utc)
     try:
         monitor = await get_monitor(session, context.workspace.id, monitor_id)
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
-    return await _monitor_response(session, context.workspace.id, monitor)
+    return await _monitor_response(session, context.workspace.id, monitor, now)
 
 
 @router.patch("/{monitor_id}", response_model=MonitorResponse)
@@ -162,7 +171,7 @@ async def update_monitor_route(
         )
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
-    response = await _monitor_response(session, context.workspace.id, monitor)
+    response = await _monitor_response(session, context.workspace.id, monitor, now)
     await session.commit()
     return response
 
@@ -197,7 +206,7 @@ async def pause_monitor_route(
         )
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
-    response = await _monitor_response(session, context.workspace.id, monitor)
+    response = await _monitor_response(session, context.workspace.id, monitor, now)
     await session.commit()
     return response
 
@@ -218,7 +227,7 @@ async def resume_monitor_route(
         )
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
-    response = await _monitor_response(session, context.workspace.id, monitor)
+    response = await _monitor_response(session, context.workspace.id, monitor, now)
     await session.commit()
     return response
 
@@ -237,7 +246,8 @@ async def replace_monitor_channels_route(
             monitor_id,
             body.channel_ids,
         )
-        response = await _monitor_response(session, context.workspace.id, monitor)
+        now = datetime.now(timezone.utc)
+        response = await _monitor_response(session, context.workspace.id, monitor, now)
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
     await session.commit()
@@ -248,10 +258,12 @@ async def _monitor_response(
     session: AsyncSession,
     workspace_id: UUID,
     monitor: Monitor,
+    now: datetime,
 ) -> MonitorResponse:
     channel_ids = await list_monitor_channel_ids(session, workspace_id, monitor.id)
     links = await links_for_monitors(session, [monitor])
-    return to_monitor_response(monitor, channel_ids, links[monitor.id])
+    running = await running_by_monitor(session, workspace_id, [monitor], now)
+    return to_monitor_response(monitor, channel_ids, links[monitor.id], running[monitor.id])
 
 
 def _updates(body: MonitorUpdateRequest) -> dict[str, object]:

@@ -30,6 +30,7 @@ _RESPONSE_KEYS = {
     "id",
     "name",
     "status",
+    "running",
     "project_id",
     "tags",
     "grace_period_seconds",
@@ -161,6 +162,7 @@ def _badge_url(token: str) -> str:
 
 def _assert_monitor_body(body: dict[str, object]) -> None:
     assert set(body) == _RESPONSE_KEYS
+    assert isinstance(body["running"], bool)
     assert isinstance(body["ping_token"], str)
     assert len(body["ping_token"]) >= 32
     assert body["ping_url"] == _ping_url(str(body["ping_token"]))
@@ -205,6 +207,8 @@ async def test_create_interval_monitor(client: AsyncClient) -> None:
     _assert_monitor_body(right)
     assert left["name"] == "Nightly backup"
     assert left["status"] == "new"
+    assert left["running"] is False
+    assert right["running"] is False
     assert left["next_expected_at"] is None
     assert left["last_ping_at"] is None
     assert left["project_id"] is None
