@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from alertify.auth.service import AuthContext
+from alertify.db.models.monitoring import Monitor
 from alertify.incidents import list_incidents
 from alertify.monitors import (
     InvalidMonitor,
@@ -15,11 +16,14 @@ from alertify.monitors import (
     MonitorNotFound,
     ProjectNotFound,
     ScheduleError,
+    channel_ids_by_monitor,
     create_monitor,
     delete_monitor,
     get_monitor,
+    list_monitor_channel_ids,
     list_monitors,
     pause_monitor,
+    replace_monitor_channels,
     resume_monitor,
     update_monitor,
 )
@@ -28,6 +32,7 @@ from alertify.plans import PlanLimit
 from services.api.deps import get_session, get_workspace_context
 from services.api.monitor_schemas import (
     IncidentResponse,
+    MonitorChannelsRequest,
     MonitorCreateRequest,
     MonitorResponse,
     MonitorUpdateRequest,
@@ -69,8 +74,9 @@ async def create_monitor_route(
         )
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
+    response = await _monitor_response(session, context.workspace.id, monitor)
     await session.commit()
-    return to_monitor_response(monitor)
+    return response
 
 
 @router.get("", response_model=list[MonitorResponse])
@@ -89,7 +95,8 @@ async def list_monitors_route(
         )
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
-    return [to_monitor_response(monitor) for monitor in monitors]
+    channel_ids = await channel_ids_by_monitor(session, monitors)
+    return [to_monitor_response(monitor, channel_ids[monitor.id]) for monitor in monitors]
 
 
 @router.get("/{monitor_id}/pings", response_model=list[PingResponse])
@@ -129,7 +136,7 @@ async def get_monitor_route(
         monitor = await get_monitor(session, context.workspace.id, monitor_id)
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
-    return to_monitor_response(monitor)
+    return await _monitor_response(session, context.workspace.id, monitor)
 
 
 @router.patch("/{monitor_id}", response_model=MonitorResponse)
@@ -150,8 +157,9 @@ async def update_monitor_route(
         )
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
+    response = await _monitor_response(session, context.workspace.id, monitor)
     await session.commit()
-    return to_monitor_response(monitor)
+    return response
 
 
 @router.delete("/{monitor_id}", status_code=204)
@@ -184,8 +192,9 @@ async def pause_monitor_route(
         )
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
+    response = await _monitor_response(session, context.workspace.id, monitor)
     await session.commit()
-    return to_monitor_response(monitor)
+    return response
 
 
 @router.post("/{monitor_id}/resume", response_model=MonitorResponse)
@@ -204,8 +213,39 @@ async def resume_monitor_route(
         )
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
+    response = await _monitor_response(session, context.workspace.id, monitor)
     await session.commit()
-    return to_monitor_response(monitor)
+    return response
+
+
+@router.put("/{monitor_id}/channels", response_model=MonitorResponse)
+async def replace_monitor_channels_route(
+    monitor_id: UUID,
+    body: MonitorChannelsRequest,
+    context: AuthContext = Depends(get_workspace_context),
+    session: AsyncSession = Depends(get_session),
+) -> MonitorResponse:
+    try:
+        monitor = await replace_monitor_channels(
+            session,
+            context.workspace.id,
+            monitor_id,
+            body.channel_ids,
+        )
+        response = await _monitor_response(session, context.workspace.id, monitor)
+    except _DOMAIN_ERRORS as exc:
+        _raise_domain(exc)
+    await session.commit()
+    return response
+
+
+async def _monitor_response(
+    session: AsyncSession,
+    workspace_id: UUID,
+    monitor: Monitor,
+) -> MonitorResponse:
+    channel_ids = await list_monitor_channel_ids(session, workspace_id, monitor.id)
+    return to_monitor_response(monitor, channel_ids)
 
 
 def _updates(body: MonitorUpdateRequest) -> dict[str, object]:

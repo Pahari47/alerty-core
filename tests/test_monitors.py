@@ -11,7 +11,7 @@ from sqlalchemy import func, select
 
 from alertify.auth.service import signup
 from alertify.config import settings
-from alertify.db.models.delivery import Event
+from alertify.db.models.delivery import Channel, Event
 from alertify.db.models.monitoring import Incident, Monitor, Ping, Project
 from alertify.db.session import session_factory
 from alertify.monitors import create_monitor, pause_monitor, resume_monitor, update_monitor
@@ -22,6 +22,8 @@ _PASSWORD = "correct-horse"
 _INTERVAL = {"type": "interval", "every": 30, "unit": "minutes"}
 _TWO_HOURS = {"type": "interval", "every": 2, "unit": "hours"}
 _CRON = {"type": "cron", "expression": "0 9 * * 1-5", "timezone": "America/New_York"}
+_SLACK = {"webhook_url": "https://hooks.slack.com/services/T00/B00/secret"}
+_WEBHOOK = {"url": "https://ops.example.com/hooks/alertify"}
 _WEEKDAY_DEADLINE = datetime(2026, 3, 16, 13, 5, tzinfo=UTC)
 _FROZEN_NOW = datetime(2026, 3, 13, 14, 0, tzinfo=UTC)
 _RESPONSE_KEYS = {
@@ -38,6 +40,8 @@ _RESPONSE_KEYS = {
     "last_ping_at",
     "created_at",
     "updated_at",
+    "channels_customized",
+    "channel_ids",
 }
 
 
@@ -130,6 +134,14 @@ async def _set_created_at(monitor_id: uuid.UUID, when: datetime) -> None:
         await session.commit()
 
 
+async def _set_channel_created_at(channel_id: uuid.UUID, when: datetime) -> None:
+    async with session_factory() as session:
+        channel = await session.get(Channel, channel_id)
+        assert channel is not None
+        channel.created_at = when
+        await session.commit()
+
+
 def _ping_url(token: str) -> str:
     base = settings.ping_base_url
     if base.endswith("/"):
@@ -172,7 +184,11 @@ async def test_create_interval_monitor(client: AsyncClient) -> None:
     assert left["tags"] == ["prod", "nightly-job"]
     assert left["grace_period_seconds"] == 300
     assert left["schedule"] == {"type": "interval", "every": 30, "unit": "minutes"}
+    assert left["channels_customized"] is False
+    assert left["channel_ids"] == []
     assert right["schedule"] == {"type": "interval", "every": 2, "unit": "hours"}
+    assert right["channels_customized"] is False
+    assert right["channel_ids"] == []
     assert right["next_expected_at"] is None
     assert right["status"] == "new"
     assert left["ping_token"] != right["ping_token"]
@@ -360,6 +376,7 @@ async def test_other_workspace_monitor_is_not_found(client: AsyncClient) -> None
             ("delete", f"/v1/monitors/{monitor_id}", {}),
             ("post", f"/v1/monitors/{monitor_id}/pause", {}),
             ("post", f"/v1/monitors/{monitor_id}/resume", {}),
+            ("put", f"/v1/monitors/{monitor_id}/channels", {"json": {"channel_ids": []}}),
         ):
             response = await client.request(method, path, **kwargs)
             assert response.status_code == 404
@@ -710,10 +727,16 @@ async def test_missing_cookie_is_unauthorized() -> None:
     async with _open_client() as anonymous:
         listed = await anonymous.get("/v1/monitors")
         created = await anonymous.post("/v1/monitors", json=_body())
+        replaced = await anonymous.put(
+            f"/v1/monitors/{uuid.uuid4()}/channels",
+            json={"channel_ids": []},
+        )
     assert listed.status_code == 401
     assert listed.json() == {"detail": "Not authenticated"}
     assert created.status_code == 401
     assert created.json() == {"detail": "Not authenticated"}
+    assert replaced.status_code == 401
+    assert replaced.json() == {"detail": "Not authenticated"}
     assert await _count(Monitor) == 0
 
 
@@ -745,3 +768,213 @@ async def test_ping_token_collision_retries(monkeypatch: pytest.MonkeyPatch) -> 
         assert second.ping_token == "b" * 43
         await session.commit()
     assert await _count(Monitor) == 2
+
+
+def _channel_body(name: str, config: dict[str, str], *, channel_type: str = "slack") -> dict[str, object]:
+    return {"name": name, "type": channel_type, "config": config}
+
+
+async def test_replace_channels_returns_the_monitor(client: AsyncClient) -> None:
+    await _signup(client)
+    ignored = await client.post(
+        "/v1/monitors",
+        json=_body(channels_customized=True, channel_ids=[str(uuid.uuid4())]),
+    )
+    assert ignored.status_code == 201
+    ignored_body = ignored.json()
+    _assert_monitor_body(ignored_body)
+    assert ignored_body["channels_customized"] is False
+    assert ignored_body["channel_ids"] == []
+    assert ignored_body["status"] == "new"
+    monitor_id = ignored_body["id"]
+    plain = await client.post("/v1/monitors", json=_body(name="Plain"))
+    assert plain.status_code == 201
+    plain_id = plain.json()["id"]
+
+    later = await client.post("/v1/channels", json=_channel_body("Later", _SLACK))
+    earlier = await client.post(
+        "/v1/channels",
+        json=_channel_body("Earlier", _WEBHOOK, channel_type="webhook"),
+    )
+    assert later.status_code == 201
+    assert earlier.status_code == 201
+    later_id = later.json()["id"]
+    earlier_id = earlier.json()["id"]
+    await _set_channel_created_at(uuid.UUID(later_id), datetime(2026, 2, 1, tzinfo=UTC))
+    await _set_channel_created_at(uuid.UUID(earlier_id), datetime(2026, 1, 1, tzinfo=UTC))
+    disabled = await client.patch(f"/v1/channels/{earlier_id}", json={"enabled": False})
+    assert disabled.status_code == 200
+    assert disabled.json()["enabled"] is False
+
+    replaced = await client.put(
+        f"/v1/monitors/{monitor_id}/channels",
+        json={"channel_ids": [later_id, earlier_id]},
+    )
+    assert replaced.status_code == 200
+    body = replaced.json()
+    _assert_monitor_body(body)
+    assert body["id"] == monitor_id
+    assert body["name"] == "Nightly backup"
+    assert body["status"] == "new"
+    assert body["channels_customized"] is True
+    assert body["channel_ids"] == [earlier_id, later_id]
+    assert body["ping_token"] == ignored_body["ping_token"]
+    assert await _events(uuid.UUID(monitor_id)) == []
+
+    fetched = await client.get(f"/v1/monitors/{monitor_id}")
+    assert fetched.status_code == 200
+    assert fetched.json()["channels_customized"] is True
+    assert fetched.json()["channel_ids"] == [earlier_id, later_id]
+
+    listed = await client.get("/v1/monitors")
+    assert listed.status_code == 200
+    by_id = {item["id"]: item for item in listed.json()}
+    assert by_id[monitor_id]["channels_customized"] is True
+    assert by_id[monitor_id]["channel_ids"] == [earlier_id, later_id]
+    assert by_id[plain_id]["channels_customized"] is False
+    assert by_id[plain_id]["channel_ids"] == []
+
+    renamed = await client.patch(f"/v1/monitors/{monitor_id}", json={"name": "Renamed"})
+    assert renamed.status_code == 200
+    assert renamed.json()["name"] == "Renamed"
+    assert renamed.json()["status"] == "new"
+    assert renamed.json()["channels_customized"] is True
+    assert renamed.json()["channel_ids"] == [earlier_id, later_id]
+
+    paused = await client.post(f"/v1/monitors/{monitor_id}/pause")
+    assert paused.status_code == 200
+    assert paused.json()["status"] == "paused"
+    assert paused.json()["channel_ids"] == [earlier_id, later_id]
+    resumed = await client.post(f"/v1/monitors/{monitor_id}/resume")
+    assert resumed.status_code == 200
+    assert resumed.json()["status"] == "new"
+    assert resumed.json()["channels_customized"] is True
+    assert resumed.json()["channel_ids"] == [earlier_id, later_id]
+
+    channels = await client.get("/v1/channels")
+    assert channels.status_code == 200
+    stored = {item["id"]: item for item in channels.json()}
+    assert stored[earlier_id]["enabled"] is False
+    assert stored[earlier_id]["config"] == _WEBHOOK
+    assert stored[later_id]["enabled"] is True
+    assert stored[later_id]["config"] == _SLACK
+    assert stored[later_id]["name"] == "Later"
+
+
+async def test_empty_channel_list_is_stored(client: AsyncClient) -> None:
+    await _signup(client)
+    created = await client.post("/v1/monitors", json=_body())
+    assert created.status_code == 201
+    monitor_id = created.json()["id"]
+    channel = await client.post("/v1/channels", json=_channel_body("Slack", _SLACK))
+    assert channel.status_code == 201
+    channel_id = channel.json()["id"]
+
+    selected = await client.put(
+        f"/v1/monitors/{monitor_id}/channels",
+        json={"channel_ids": [channel_id]},
+    )
+    assert selected.status_code == 200
+    assert selected.json()["channel_ids"] == [channel_id]
+
+    cleared = await client.put(
+        f"/v1/monitors/{monitor_id}/channels",
+        json={"channel_ids": []},
+    )
+    assert cleared.status_code == 200
+    body = cleared.json()
+    _assert_monitor_body(body)
+    assert body["channels_customized"] is True
+    assert body["channel_ids"] == []
+    assert body["status"] == "new"
+    assert await _events(uuid.UUID(monitor_id)) == []
+
+    fetched = await client.get(f"/v1/monitors/{monitor_id}")
+    assert fetched.json()["channels_customized"] is True
+    assert fetched.json()["channel_ids"] == []
+    still = await client.get("/v1/channels")
+    assert [item["id"] for item in still.json()] == [channel_id]
+    assert still.json()[0]["enabled"] is True
+    assert still.json()[0]["config"] == _SLACK
+
+
+async def test_bad_channel_ids_leave_the_set_unchanged(client: AsyncClient) -> None:
+    await _signup(client)
+    created = await client.post("/v1/monitors", json=_body())
+    monitor_id = created.json()["id"]
+    own = await client.post("/v1/channels", json=_channel_body("Own", _SLACK))
+    assert own.status_code == 201
+    own_id = own.json()["id"]
+    selected = await client.put(
+        f"/v1/monitors/{monitor_id}/channels",
+        json={"channel_ids": [own_id]},
+    )
+    assert selected.status_code == 200
+
+    async with _open_client() as other:
+        await _signup(other, name="Bea", email="bea-channels@example.com")
+        foreign = await other.post("/v1/channels", json=_channel_body("Foreign", _WEBHOOK, channel_type="webhook"))
+        assert foreign.status_code == 201
+        foreign_id = foreign.json()["id"]
+
+    cases = [
+        ({"channel_ids": [own_id, own_id]}, "Channel ids must be unique."),
+        ({"channel_ids": [foreign_id]}, "Channel is not in this workspace."),
+        ({"channel_ids": [str(uuid.uuid4())]}, "Channel is not in this workspace."),
+        ({"channel_ids": [own_id, foreign_id]}, "Channel is not in this workspace."),
+    ]
+    for payload, detail in cases:
+        response = await client.put(f"/v1/monitors/{monitor_id}/channels", json=payload)
+        assert response.status_code == 400
+        assert response.json() == {"detail": detail}
+        fetched = await client.get(f"/v1/monitors/{monitor_id}")
+        assert fetched.json()["channels_customized"] is True
+        assert fetched.json()["channel_ids"] == [own_id]
+        assert fetched.json()["status"] == "new"
+
+    for payload in (
+        {},
+        {"channel_ids": "nope"},
+        {"channel_ids": ["not-a-uuid"]},
+        {"channel_ids": None},
+    ):
+        response = await client.put(f"/v1/monitors/{monitor_id}/channels", json=payload)
+        assert response.status_code == 422
+        fetched = await client.get(f"/v1/monitors/{monitor_id}")
+        assert fetched.json()["channel_ids"] == [own_id]
+    assert await _events(uuid.UUID(monitor_id)) == []
+    listed = await client.get("/v1/channels")
+    assert [item["id"] for item in listed.json()] == [own_id]
+
+
+async def test_replace_channels_for_another_workspace_is_not_found(client: AsyncClient) -> None:
+    await _signup(client)
+    own = await client.post("/v1/channels", json=_channel_body("Own", _SLACK))
+    assert own.status_code == 201
+    own_id = own.json()["id"]
+    async with _open_client() as other:
+        await _signup(other, name="Bea", email="bea-monitor@example.com")
+        created = await other.post("/v1/monitors", json=_body(name="Theirs"))
+        assert created.status_code == 201
+        monitor_id = created.json()["id"]
+        assert created.json()["channels_customized"] is False
+        assert created.json()["channel_ids"] == []
+
+        missing = await client.put(
+            f"/v1/monitors/{monitor_id}/channels",
+            json={"channel_ids": [own_id]},
+        )
+        unknown = await client.put(
+            f"/v1/monitors/{uuid.uuid4()}/channels",
+            json={"channel_ids": []},
+        )
+        assert missing.status_code == 404
+        assert missing.json() == {"detail": "Monitor not found"}
+        assert unknown.status_code == 404
+        assert unknown.json() == {"detail": "Monitor not found"}
+
+        still = await other.get(f"/v1/monitors/{monitor_id}")
+        assert still.status_code == 200
+        assert still.json()["name"] == "Theirs"
+        assert still.json()["channels_customized"] is False
+        assert still.json()["channel_ids"] == []

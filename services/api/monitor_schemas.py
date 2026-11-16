@@ -30,6 +30,10 @@ class MonitorUpdateRequest(BaseModel):
     schedule: dict[str, Any] | None = None
 
 
+class MonitorChannelsRequest(BaseModel):
+    channel_ids: list[uuid.UUID]
+
+
 class IntervalScheduleResponse(BaseModel):
     type: Literal["interval"]
     every: int
@@ -62,9 +66,13 @@ class MonitorResponse(BaseModel):
     last_ping_at: datetime | None
     created_at: datetime
     updated_at: datetime
+    channels_customized: bool
+    channel_ids: list[uuid.UUID]
 
 
-def to_monitor_response(monitor: Monitor) -> MonitorResponse:
+def to_monitor_response(monitor: Monitor, channel_ids: list[uuid.UUID]) -> MonitorResponse:
+    """A monitor that has never had its set replaced reports no channel ids."""
+    stored = list(channel_ids) if monitor.channels_customized else []
     return MonitorResponse(
         id=monitor.id,
         name=monitor.name,
@@ -79,6 +87,8 @@ def to_monitor_response(monitor: Monitor) -> MonitorResponse:
         last_ping_at=monitor.last_ping_at,
         created_at=monitor.created_at,
         updated_at=monitor.updated_at,
+        channels_customized=monitor.channels_customized,
+        channel_ids=stored,
     )
 
 
