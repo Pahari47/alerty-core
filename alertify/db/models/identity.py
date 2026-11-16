@@ -14,12 +14,22 @@ from alertify.db.base import (
     uuid_pk,
     workspace_fk,
 )
-from alertify.db.models.enums import MemberRole, not_blank, null_or_not_blank, sql_string, values_in
+from alertify.db.models.enums import (
+    MemberRole,
+    ReportCadence,
+    not_blank,
+    null_or_not_blank,
+    sql_string,
+    values_in,
+)
 
 
 class Workspace(Base):
     __tablename__ = "workspaces"
-    __table_args__ = (not_blank("name", "name_not_blank"),)
+    __table_args__ = (
+        not_blank("name", "name_not_blank"),
+        values_in("report", ReportCadence, "report"),
+    )
 
     id: Mapped[uuid.UUID] = uuid_pk()
     plan_id: Mapped[uuid.UUID] = mapped_column(
@@ -29,6 +39,23 @@ class Workspace(Base):
         index=True,
     )
     name: Mapped[str] = mapped_column(String(200), nullable=False)
+    report: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default=ReportCadence.OFF.value,
+        server_default=sql_string(ReportCadence.OFF.value),
+        comment="Email report cadence: off, weekly, or monthly.",
+    )
+    report_enabled_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment="Set when the report changes to weekly or monthly.",
+    )
+    report_sent_period: Mapped[str | None] = mapped_column(
+        String(32),
+        nullable=True,
+        comment="Period key of the last report email that was sent.",
+    )
     created_at: Mapped[datetime] = created_at_column()
     updated_at: Mapped[datetime] = updated_at_column()
 

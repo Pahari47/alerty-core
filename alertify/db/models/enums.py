@@ -10,6 +10,12 @@ class MemberRole(StrEnum):
     MEMBER = "member"
 
 
+class ReportCadence(StrEnum):
+    OFF = "off"
+    WEEKLY = "weekly"
+    MONTHLY = "monthly"
+
+
 class CheckType(StrEnum):
     HEARTBEAT = "heartbeat"
 

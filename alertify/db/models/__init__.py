@@ -12,6 +12,7 @@ from alertify.db.models.enums import (
     NotificationAttemptStatus,
     NotificationStatus,
     PingKind,
+    ReportCadence,
     ScheduleType,
 )
 from alertify.db.models.identity import ApiKey, User, Workspace, WorkspaceMember
@@ -39,6 +40,7 @@ __all__ = [
     "PingKind",
     "Plan",
     "Project",
+    "ReportCadence",
     "ScheduleType",
     "User",
     "Workspace",

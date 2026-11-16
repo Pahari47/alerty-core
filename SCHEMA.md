@@ -56,6 +56,9 @@ erDiagram
         uuid id PK
         uuid plan_id FK
         string name
+        string report
+        timestamptz report_enabled_at "nullable"
+        string report_sent_period "nullable"
         timestamptz created_at
         timestamptz updated_at
     }

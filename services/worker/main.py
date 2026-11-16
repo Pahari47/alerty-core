@@ -1,4 +1,4 @@
-"""Missed-ping detector.
+"""Missed-ping detector and workspace report sender.
 
 Run it from backend-alertify as:
 
@@ -12,7 +12,14 @@ from datetime import datetime, timezone
 
 from alertify.checks import mark_one_overdue
 from alertify.config import settings
-from alertify.db.session import session_factory
+from alertify.db.session import engine, session_factory
+from alertify.notifications.transport import Transport, default_transport
+from alertify.reports import (
+    claim_due_report,
+    record_report_sent,
+    release_report_lock,
+    try_report_lock,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -48,22 +55,158 @@ async def run_pass(now: datetime | None = None) -> int:
     return len(marked_ids)
 
 
+def _smtp_configured() -> bool:
+    return bool(settings.smtp_host.strip() and settings.smtp_from.strip())
+
+
+async def run_report_pass(
+    now: datetime | None = None,
+    transport: Transport | None = None,
+) -> int:
+    """Send at most one due workspace report.
+
+    Uses the current UTC time when ``now`` is omitted. The process SMTP
+    transport is used when ``transport`` is omitted. Workspaces with no
+    monitors, and workspaces with no owner, are skipped and do not advance
+    ``report_sent_period``. The row lock is released before SMTP. The period
+    is recorded only after the send returns. A send error leaves the period
+    unsent. When SMTP is not configured, the workspace id is logged and this
+    pass sends nothing. Does not sleep.
+    """
+    moment = datetime.now(timezone.utc) if now is None else now
+    sender = default_transport if transport is None else transport
+    exclude: set[uuid.UUID] = set()
+    while True:
+        async with session_factory() as session:
+            try:
+                claimed = await claim_due_report(session, moment, exclude=exclude)
+            except Exception:
+                await session.rollback()
+                raise
+            if claimed is None:
+                await session.rollback()
+                return 0
+            exclude.add(claimed.workspace_id)
+            email = claimed.email
+            if email is None:
+                await session.rollback()
+                continue
+            outcome = await _send_claimed(session, email, sender)
+            if outcome == "sent":
+                return 1
+            if outcome == "unconfigured":
+                return 0
+
+
+async def _send_claimed(session, email, sender: Transport) -> str:
+    """Release the row lock, send, then record. Returns sent, failed, or unconfigured.
+
+    The advisory lock is held on its own connection for the SMTP call. That
+    connection is not the session's connection, so committing the row lock
+    does not drop it.
+    """
+    async with engine.connect() as held:
+        acquired = await try_report_lock(held, email.workspace_id)
+        if not acquired:
+            await held.rollback()
+            await session.rollback()
+            return "busy"
+        await held.commit()
+        try:
+            await session.commit()
+            if not _smtp_configured():
+                logger.warning(
+                    "workspace report left unsent because smtp is not configured workspace_id=%s",
+                    email.workspace_id,
+                )
+                return "unconfigured"
+            await sender.send_mail(
+                host=settings.smtp_host.strip(),
+                port=settings.smtp_port,
+                username=settings.smtp_username,
+                password=settings.smtp_password,
+                sender=settings.smtp_from.strip(),
+                recipient=email.recipient,
+                subject=email.subject,
+                body=email.body,
+                starttls=settings.smtp_starttls,
+            )
+            async with session_factory() as record_session:
+                await record_report_sent(
+                    record_session,
+                    email.workspace_id,
+                    email.period_key,
+                )
+                await record_session.commit()
+        except Exception:
+            await session.rollback()
+            logger.exception(
+                "workspace report send failed workspace_id=%s",
+                email.workspace_id,
+            )
+            return "failed"
+        else:
+            logger.info(
+                "sent workspace report workspace_id=%s period=%s",
+                email.workspace_id,
+                email.period_key,
+            )
+            return "sent"
+        finally:
+            await _unlock_held(held, email.workspace_id)
+
+
+async def _unlock_held(held, workspace_id: uuid.UUID) -> None:
+    try:
+        await release_report_lock(held, workspace_id)
+        await held.commit()
+    except Exception:
+        logger.exception(
+            "workspace report lock release failed workspace_id=%s",
+            workspace_id,
+        )
+        try:
+            await held.invalidate()
+        except Exception:
+            logger.exception(
+                "workspace report connection invalidate failed workspace_id=%s",
+                workspace_id,
+            )
+
+
+async def run_once(
+    now: datetime | None = None,
+    transport: Transport | None = None,
+) -> None:
+    """One wake. Overdue monitors commit before the report pass. Does not sleep.
+
+    A failure in either pass is logged. The report pass cannot undo a monitor
+    the overdue pass already committed.
+    """
+    try:
+        await run_pass(now)
+    except Exception:
+        logger.exception("worker pass failed")
+    try:
+        await run_report_pass(now, transport=transport)
+    except Exception:
+        logger.exception("workspace report pass failed")
+
+
 async def main() -> None:
     """Poll until the process is stopped.
 
     A pass that marks monitors logs the count and those monitor ids. A pass
-    that marks nothing is silent. A failed pass is logged, then the loop sleeps
-    and continues.
+    that marks nothing is silent. A failed overdue pass is logged. The report
+    pass runs after that, and a report failure is logged too. The loop then
+    sleeps and continues.
     """
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
     while True:
-        try:
-            await run_pass()
-        except Exception:
-            logger.exception("worker pass failed")
+        await run_once()
         await asyncio.sleep(settings.worker_poll_seconds)
 
 
