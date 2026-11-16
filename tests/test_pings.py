@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import func, select
@@ -59,6 +59,26 @@ async def _stored(monitor_id: uuid.UUID) -> dict[str, object]:
             "next_expected_at": monitor.next_expected_at,
             "workspace_id": monitor.workspace_id,
         }
+
+
+async def _runs(monitor_id: uuid.UUID) -> list[dict[str, object]]:
+    async with session_factory() as session:
+        rows = (
+            await session.scalars(
+                select(Ping)
+                .where(Ping.monitor_id == monitor_id)
+                .order_by(Ping.received_at, Ping.id)
+            )
+        ).all()
+        return [
+            {
+                "kind": row.kind,
+                "rid": row.rid,
+                "duration_ms": row.duration_ms,
+                "received_at": row.received_at,
+            }
+            for row in rows
+        ]
 
 
 async def _pings(monitor_id: uuid.UUID) -> list[dict[str, object]]:
@@ -733,3 +753,189 @@ async def test_missed_deadline_copies_the_latest_body_and_inserts_no_ping() -> N
     down = _of_type(await _events(monitor_id), "monitor.down")
     assert len(down) == 1
     assert down[0]["payload"] == {"from_status": "up", "body": "disk full"}
+
+
+_RID_A = uuid.UUID("550e8400-e29b-41d4-a716-446655440000")
+_RID_B = uuid.UUID("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
+
+
+async def test_same_rid_stores_the_gap_on_the_success_only() -> None:
+    start = datetime(2026, 3, 13, 14, 0, tzinfo=UTC)
+    done = start + timedelta(seconds=2, microseconds=1500)
+    async with session_factory() as session:
+        monitor = await _create(session, "rid-gap@example.com", now=start)
+        monitor_id = monitor.id
+        token = monitor.ping_token
+        await record_ping(session, token, PingKind.START, start, rid=_RID_A)
+        await session.refresh(monitor)
+        assert monitor.status == "new"
+        assert monitor.last_ping_at is None
+        assert monitor.next_expected_at == start + timedelta(seconds=300)
+        await record_ping(session, token, PingKind.SUCCESS, done, rid=_RID_A)
+        await session.refresh(monitor)
+        assert monitor.status == "up"
+        await session.commit()
+
+    assert await _runs(monitor_id) == [
+        {"kind": "start", "rid": _RID_A, "duration_ms": None, "received_at": start},
+        {"kind": "success", "rid": _RID_A, "duration_ms": 2001, "received_at": done},
+    ]
+
+
+async def test_overlapping_runs_keep_their_own_durations() -> None:
+    start_a = datetime(2026, 3, 13, 14, 0, tzinfo=UTC)
+    start_b = start_a + timedelta(seconds=1)
+    done_a = start_a + timedelta(seconds=4, microseconds=200)
+    done_b = start_a + timedelta(seconds=9, microseconds=900)
+    async with session_factory() as session:
+        monitor = await _create(session, "rid-overlap@example.com", now=start_a)
+        monitor_id = monitor.id
+        token = monitor.ping_token
+        await record_ping(session, token, PingKind.START, start_a, rid=_RID_A)
+        await record_ping(session, token, PingKind.START, start_b, rid=_RID_B)
+        await record_ping(session, token, PingKind.SUCCESS, done_a, rid=_RID_A)
+        await record_ping(session, token, PingKind.SUCCESS, done_b, rid=_RID_B)
+        await session.commit()
+
+    assert await _runs(monitor_id) == [
+        {"kind": "start", "rid": _RID_A, "duration_ms": None, "received_at": start_a},
+        {"kind": "start", "rid": _RID_B, "duration_ms": None, "received_at": start_b},
+        {"kind": "success", "rid": _RID_A, "duration_ms": 4000, "received_at": done_a},
+        {"kind": "success", "rid": _RID_B, "duration_ms": 8000, "received_at": done_b},
+    ]
+
+
+async def test_start_then_success_without_rid_moves_the_deadline() -> None:
+    start = datetime(2026, 3, 13, 14, 0, tzinfo=UTC)
+    done = start + timedelta(seconds=12, microseconds=2500)
+    async with session_factory() as session:
+        monitor = await _create(session, "rid-none@example.com", now=start)
+        monitor_id = monitor.id
+        token = monitor.ping_token
+        await record_ping(session, token, PingKind.START, start)
+        await session.refresh(monitor)
+        assert monitor.status == "new"
+        assert monitor.last_ping_at is None
+        assert monitor.next_expected_at == start + timedelta(seconds=300)
+        await record_ping(session, token, PingKind.SUCCESS, done)
+        await session.refresh(monitor)
+        assert monitor.status == "up"
+        assert monitor.last_ping_at == done
+        assert monitor.next_expected_at == done + timedelta(minutes=35)
+        await session.commit()
+
+    assert await _runs(monitor_id) == [
+        {"kind": "start", "rid": None, "duration_ms": None, "received_at": start},
+        {"kind": "success", "rid": None, "duration_ms": 12002, "received_at": done},
+    ]
+
+
+async def test_second_success_without_a_new_start_has_no_duration() -> None:
+    start = datetime(2026, 3, 13, 14, 0, tzinfo=UTC)
+    first = start + timedelta(seconds=5)
+    second = start + timedelta(seconds=9)
+    async with session_factory() as session:
+        monitor = await _create(session, "rid-second@example.com", now=start)
+        monitor_id = monitor.id
+        token = monitor.ping_token
+        await record_ping(session, token, PingKind.START, start)
+        await record_ping(session, token, PingKind.SUCCESS, first)
+        await record_ping(session, token, PingKind.SUCCESS, second)
+        await session.commit()
+
+    assert await _runs(monitor_id) == [
+        {"kind": "start", "rid": None, "duration_ms": None, "received_at": start},
+        {"kind": "success", "rid": None, "duration_ms": 5000, "received_at": first},
+        {"kind": "success", "rid": None, "duration_ms": None, "received_at": second},
+    ]
+
+
+async def test_log_and_other_rid_leave_the_pair_in_place() -> None:
+    start = datetime(2026, 3, 13, 14, 0, tzinfo=UTC)
+    logged = start + timedelta(seconds=1)
+    other = start + timedelta(seconds=2)
+    done = start + timedelta(seconds=6, microseconds=100)
+    async with session_factory() as session:
+        monitor = await _create(session, "rid-between@example.com", now=start)
+        monitor_id = monitor.id
+        token = monitor.ping_token
+        await record_ping(session, token, PingKind.START, start, rid=_RID_A)
+        await record_ping(session, token, PingKind.LOG, logged, rid=_RID_A, body="note")
+        await record_ping(session, token, PingKind.SUCCESS, other, rid=_RID_B)
+        await record_ping(session, token, PingKind.SUCCESS, done, rid=_RID_A)
+        await session.commit()
+
+    assert await _runs(monitor_id) == [
+        {"kind": "start", "rid": _RID_A, "duration_ms": None, "received_at": start},
+        {"kind": "log", "rid": _RID_A, "duration_ms": None, "received_at": logged},
+        {"kind": "success", "rid": _RID_B, "duration_ms": None, "received_at": other},
+        {"kind": "success", "rid": _RID_A, "duration_ms": 6000, "received_at": done},
+    ]
+
+
+async def test_fail_with_rid_stores_duration_and_marks_down() -> None:
+    start = datetime(2026, 3, 13, 14, 0, tzinfo=UTC)
+    failed = start + timedelta(seconds=8, microseconds=1500)
+    async with session_factory() as session:
+        monitor = await _create(session, "rid-fail@example.com", now=start)
+        monitor_id = monitor.id
+        workspace_id = monitor.workspace_id
+        token = monitor.ping_token
+        await record_ping(session, token, PingKind.START, start, rid=_RID_A)
+        await record_ping(
+            session,
+            token,
+            PingKind.FAIL,
+            failed,
+            rid=_RID_A,
+            body="disk full",
+        )
+        await session.commit()
+
+    stored = await _stored(monitor_id)
+    assert stored["status"] == "down"
+    assert stored["last_ping_at"] is None
+    assert stored["next_expected_at"] is None
+    assert await _runs(monitor_id) == [
+        {"kind": "start", "rid": _RID_A, "duration_ms": None, "received_at": start},
+        {"kind": "fail", "rid": _RID_A, "duration_ms": 8001, "received_at": failed},
+    ]
+    assert await _incidents(monitor_id) == [
+        {"started_at": failed, "resolved_at": None, "workspace_id": workspace_id}
+    ]
+    down = _of_type(await _events(monitor_id), "monitor.down")
+    assert len(down) == 1
+    assert down[0]["payload"] == {"from_status": "new", "body": "disk full"}
+    assert "duration_ms" not in down[0]["payload"]
+    assert "rid" not in down[0]["payload"]
+
+
+async def test_gap_longer_than_72_hours_is_stored() -> None:
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    done = start + timedelta(hours=72, seconds=1, microseconds=999)
+    async with session_factory() as session:
+        monitor = await _create(session, "rid-long@example.com", now=start)
+        monitor_id = monitor.id
+        token = monitor.ping_token
+        await record_ping(session, token, PingKind.START, start, rid=_RID_A)
+        await record_ping(session, token, PingKind.SUCCESS, done, rid=_RID_A)
+        await session.commit()
+
+    assert await _runs(monitor_id) == [
+        {"kind": "start", "rid": _RID_A, "duration_ms": None, "received_at": start},
+        {"kind": "success", "rid": _RID_A, "duration_ms": 259_201_000, "received_at": done},
+    ]
+
+
+async def test_sub_millisecond_gap_is_zero() -> None:
+    start = datetime(2026, 3, 13, 14, 0, tzinfo=UTC)
+    done = start + timedelta(microseconds=999)
+    async with session_factory() as session:
+        monitor = await _create(session, "rid-zero@example.com", now=start)
+        monitor_id = monitor.id
+        token = monitor.ping_token
+        await record_ping(session, token, PingKind.START, start, rid=_RID_A)
+        await record_ping(session, token, PingKind.SUCCESS, done, rid=_RID_A)
+        await session.commit()
+
+    assert (await _runs(monitor_id))[1]["duration_ms"] == 0

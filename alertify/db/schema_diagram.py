@@ -7,7 +7,7 @@ Run from backend-alertify:
 
 from pathlib import Path
 
-from sqlalchemy import Boolean, DateTime, Integer, String, Text, UniqueConstraint
+from sqlalchemy import BigInteger, Boolean, DateTime, Integer, String, Text, UniqueConstraint
 
 import alertify.db.models  # noqa: F401
 from alertify.db.base import Base
@@ -122,6 +122,8 @@ def _column_type(column) -> str:
         return "text"
     if isinstance(column_type, String):
         return "string"
+    if isinstance(column_type, BigInteger):
+        return "bigint"
     if isinstance(column_type, Integer):
         return "int"
     if isinstance(column_type, Boolean):

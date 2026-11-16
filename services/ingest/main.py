@@ -15,7 +15,7 @@ from fastapi.responses import PlainTextResponse
 from alertify.config import settings
 from alertify.db.models.enums import PingKind
 from alertify.db.session import session_factory
-from alertify.pings import PingNotFound, PingRateLimiter, record_ping
+from alertify.pings import InvalidRid, PingNotFound, PingRateLimiter, parse_rid, record_ping
 from alertify.pings.body import decode_body
 
 app = FastAPI()
@@ -56,6 +56,10 @@ async def ping_success(token: str, request: Request) -> PlainTextResponse:
 async def _record(token: str, kind: PingKind, request: Request) -> PlainTextResponse:
     if not app.state.limiter.allow(token):
         return PlainTextResponse("Too many pings\n", status_code=429)
+    try:
+        rid = parse_rid(request.query_params.getlist("rid"))
+    except InvalidRid:
+        return PlainTextResponse("Invalid rid\n", status_code=400)
     body = await _read_body(request)
     async with session_factory() as session:
         try:
@@ -65,6 +69,7 @@ async def _record(token: str, kind: PingKind, request: Request) -> PlainTextResp
                 kind,
                 datetime.now(timezone.utc),
                 body=body,
+                rid=rid,
             )
             await session.commit()
         except PingNotFound:

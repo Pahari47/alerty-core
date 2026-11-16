@@ -4,7 +4,7 @@ Writes flush and do not commit. The caller owns the transaction.
 """
 
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -17,6 +17,12 @@ from alertify.pings.errors import PingNotFound
 from alertify.plans import PingHistory, enforce_plan
 
 _LATEST = 50
+_COMPLETIONS = (PingKind.SUCCESS, PingKind.FAIL)
+_PAIR_KINDS = (
+    PingKind.START.value,
+    PingKind.SUCCESS.value,
+    PingKind.FAIL.value,
+)
 
 
 async def record_ping(
@@ -26,17 +32,25 @@ async def record_ping(
     now: datetime,
     *,
     body: str | None = None,
+    rid: uuid.UUID | None = None,
 ) -> Monitor:
     """Insert one ping for this token and apply the single matching rule.
 
     The token is the credential. It is not logged and it is not scoped by
     workspace. ``body`` is stored on the ping and is not logged. None stores
-    null. A log ping inserts the row and leaves status, the deadline,
+    null. ``rid`` is the optional run id, already a UUID or None. A success
+    or fail stores ``duration_ms`` when the latest earlier start, success, or
+    fail with that same run id is a start. A log stores the run id and never
+    a duration. A log ping inserts the row and leaves status, the deadline,
     ``last_ping_at``, and incidents unchanged. It writes no event.
     """
     moment = _require_aware(now)
     ping_kind = _require_kind(kind)
+    run_id = _require_rid(rid)
     monitor = await _lock_by_token(session, token)
+    duration_ms = None
+    if ping_kind in _COMPLETIONS:
+        duration_ms = await _paired_duration(session, monitor, run_id, moment)
     session.add(
         Ping(
             workspace_id=monitor.workspace_id,
@@ -44,6 +58,8 @@ async def record_ping(
             kind=ping_kind.value,
             received_at=moment,
             body=_clean_body(body),
+            rid=run_id,
+            duration_ms=duration_ms,
         )
     )
     # The down or recovery event reads this ping. Flush it first.
@@ -103,6 +119,14 @@ def _require_kind(kind: PingKind) -> PingKind:
         raise ValueError("Ping kind must be success, start, fail, or log.") from exc
 
 
+def _require_rid(rid: uuid.UUID | None) -> uuid.UUID | None:
+    if rid is None:
+        return None
+    if not isinstance(rid, uuid.UUID):
+        raise ValueError("rid must be a UUID or None")
+    return rid
+
+
 def _clean_body(body: str | None) -> str | None:
     """Store null for an empty body. Postgres text cannot hold a NUL byte."""
     if body is None:
@@ -111,6 +135,43 @@ def _clean_body(body: str | None) -> str | None:
     if cleaned == "":
         return None
     return cleaned
+
+
+async def _paired_duration(
+    session: AsyncSession,
+    monitor: Monitor,
+    rid: uuid.UUID | None,
+    moment: datetime,
+) -> int | None:
+    """Whole milliseconds from the paired start, or null when there is none.
+
+    One indexed read while ``monitor`` is already locked. The row is the
+    latest earlier start, success, or fail for this monitor and workspace
+    with the same run id. Null matches null. A log is ignored, so it cannot
+    sit between a start and its completion. A success or fail in that spot
+    means this completion has no pair.
+    """
+    same_rid = Ping.rid.is_(None) if rid is None else Ping.rid == rid
+    previous = await session.scalar(
+        select(Ping)
+        .where(
+            Ping.workspace_id == monitor.workspace_id,
+            Ping.monitor_id == monitor.id,
+            same_rid,
+            Ping.kind.in_(_PAIR_KINDS),
+            Ping.received_at < moment,
+        )
+        .order_by(Ping.received_at.desc())
+        .limit(1)
+    )
+    if previous is None or previous.kind != PingKind.START.value:
+        return None
+    return _whole_milliseconds(moment - previous.received_at)
+
+
+def _whole_milliseconds(delta: timedelta) -> int:
+    """Whole milliseconds in ``delta``. A fraction of a millisecond is dropped."""
+    return delta // timedelta(milliseconds=1)
 
 
 async def _lock_by_token(session: AsyncSession, token: str) -> Monitor:

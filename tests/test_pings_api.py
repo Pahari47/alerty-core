@@ -18,7 +18,7 @@ UTC = timezone.utc
 _PASSWORD = "correct-horse"
 _INTERVAL = {"type": "interval", "every": 30, "unit": "minutes"}
 _KINDS = (PingKind.SUCCESS, PingKind.START, PingKind.FAIL)
-_KEYS = {"id", "kind", "received_at", "body"}
+_KEYS = {"id", "kind", "received_at", "body", "duration_ms"}
 
 
 def _monitor(**overrides: object) -> dict[str, object]:
@@ -89,7 +89,9 @@ async def test_lists_newest_pings_and_caps_at_50(client: AsyncClient) -> None:
     assert {"success", "start", "fail"} <= {item["kind"] for item in body}
     for item, row in zip(body, stored[:50], strict=True):
         assert set(item) == _KEYS
+        assert "rid" not in item
         assert item["body"] is None
+        assert item["duration_ms"] is None or isinstance(item["duration_ms"], int)
         assert item["id"] == str(row.id)
         received = datetime.fromisoformat(item["received_at"])
         assert received.tzinfo is not None
@@ -120,6 +122,32 @@ async def test_other_workspace_monitor_pings_are_not_found(client: AsyncClient) 
         assert own.status_code == 200
         assert len(own.json()) == 1
         assert own.json()[0]["kind"] == "fail"
+
+
+async def test_list_returns_duration_ms_and_omits_rid(client: AsyncClient) -> None:
+    await _signup(client, email="duration@example.com")
+    created = await client.post("/v1/monitors", json=_monitor())
+    assert created.status_code == 201
+    monitor_id = created.json()["id"]
+    token = str(created.json()["ping_token"])
+    rid = uuid.UUID("550e8400-e29b-41d4-a716-446655440000")
+    start = datetime.now(UTC).replace(microsecond=0) - timedelta(seconds=5)
+    done = start + timedelta(seconds=2, microseconds=1500)
+    async with session_factory() as session:
+        await record_ping(session, token, PingKind.START, start, rid=rid)
+        await record_ping(session, token, PingKind.SUCCESS, done, rid=rid)
+        await session.commit()
+
+    listed = await client.get(f"/v1/monitors/{monitor_id}/pings")
+    assert listed.status_code == 200
+    body = listed.json()
+    assert [row["kind"] for row in body] == ["success", "start"]
+    assert body[0]["duration_ms"] == 2001
+    assert body[1]["duration_ms"] is None
+    for row in body:
+        assert set(row) == _KEYS
+        assert "rid" not in row
+        assert row["body"] is None
 
 
 async def test_pings_require_a_session() -> None:

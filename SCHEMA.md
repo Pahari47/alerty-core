@@ -130,6 +130,8 @@ erDiagram
         string kind
         timestamptz received_at
         text body "nullable"
+        uuid rid "nullable"
+        bigint duration_ms "nullable"
         timestamptz created_at
         timestamptz updated_at
     }
@@ -230,6 +232,7 @@ erDiagram
 | monitor_channels | `ix_monitor_channels_workspace_id` | workspace_id |  |
 | pings | `pk_pings` | id | primary key |
 | pings | `ix_pings_monitor_id_received_at` | monitor_id, received_at |  |
+| pings | `ix_pings_monitor_id_rid_received_at` | monitor_id, rid, received_at |  |
 | pings | `ix_pings_workspace_id` | workspace_id |  |
 | incidents | `pk_incidents` | id | primary key |
 | incidents | `ix_incidents_monitor_id` | monitor_id |  |

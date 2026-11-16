@@ -91,6 +91,20 @@ async def _ping_count(monitor_id: uuid.UUID) -> int:
         return int(count or 0)
 
 
+async def _runs(
+    monitor_id: uuid.UUID,
+) -> list[tuple[str, uuid.UUID | None, int | None]]:
+    async with session_factory() as session:
+        rows = (
+            await session.scalars(
+                select(Ping)
+                .where(Ping.monitor_id == monitor_id)
+                .order_by(Ping.received_at, Ping.id)
+            )
+        ).all()
+        return [(row.kind, row.rid, row.duration_ms) for row in rows]
+
+
 async def _bodies(monitor_id: uuid.UUID) -> list[tuple[str, str | None]]:
     async with session_factory() as session:
         rows = (
@@ -369,9 +383,13 @@ async def test_log_ping_is_listed_and_leaves_state(
     rows = listed.json()
     assert [row["kind"] for row in rows] == ["log", "fail", "success"]
     assert rows[0]["body"] == "still running"
-    assert set(rows[0]) == {"id", "kind", "received_at", "body"}
+    assert set(rows[0]) == {"id", "kind", "received_at", "body", "duration_ms"}
+    assert rows[0]["duration_ms"] is None
+    assert "rid" not in rows[0]
     assert rows[1]["body"] is None
+    assert rows[1]["duration_ms"] is None
     assert rows[2]["body"] is None
+    assert rows[2]["duration_ms"] is None
 
     missing_get = await ingest.get(f"/ping/{token}/log")
     assert missing_get.status_code != 200
@@ -502,3 +520,194 @@ async def test_fail_body_is_stored_and_sent_without_being_logged(
     assert hook["json"]["body"] == "disk full"
     assert token not in json.dumps(hook["json"])
     assert "disk full" in hook["json"]["body"]
+
+
+_SAMPLE_RID = "550e8400-e29b-41d4-a716-446655440000"
+_BAD_RID_QUERIES: list[list[tuple[str, str]]] = [
+    [("rid", "")],
+    [("rid", "{" + _SAMPLE_RID + "}")],
+    [("rid", _SAMPLE_RID.replace("-", ""))],
+    [("rid", _SAMPLE_RID), ("rid", _SAMPLE_RID)],
+    [("rid", " " + _SAMPLE_RID)],
+    [("rid", _SAMPLE_RID + " ")],
+    [("rid", "not-a-uuid")],
+]
+_RID_ROUTES = (
+    ("GET", ""),
+    ("POST", ""),
+    ("GET", "/start"),
+    ("POST", "/start"),
+    ("GET", "/fail"),
+    ("POST", "/fail"),
+    ("POST", "/log"),
+)
+
+
+async def test_bad_rid_returns_400_and_does_not_read_the_monitor(
+    ingest: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monitor_id, token = await _new_monitor("bad-rid@example.com")
+    assert (await ingest.post(f"/ping/{token}")).status_code == 200
+    before = await _stored(monitor_id)
+    count = await _ping_count(monitor_id)
+    ingest_app.state.limiter = PingRateLimiter(per_minute=60, burst=200)
+
+    def fail_open(*args: object, **kwargs: object) -> None:
+        raise AssertionError("bad rid opened a database session")
+
+    monkeypatch.setattr("services.ingest.main.session_factory", fail_open)
+    unknown = "not-a-real-ping-token-0123456789"
+    for method, path in _RID_ROUTES:
+        for query in _BAD_RID_QUERIES:
+            response = await ingest.request(
+                method,
+                f"/ping/{token}{path}",
+                params=query,
+                content=b"secret-body",
+            )
+            assert response.status_code == 400
+            assert response.text == "Invalid rid\n"
+            assert response.headers["content-type"].startswith("text/plain")
+            assert "secret-body" not in response.text
+    unknown_response = await ingest.post(
+        f"/ping/{unknown}",
+        params=[("rid", "")],
+    )
+    assert unknown_response.status_code == 400
+    assert unknown_response.text == "Invalid rid\n"
+
+    monkeypatch.undo()
+    assert await _stored(monitor_id) == before
+    assert await _ping_count(monitor_id) == count
+
+
+async def test_bad_rid_is_rate_limited_before_it_is_validated(
+    ingest: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monitor_id, token = await _new_monitor("rid-flood@example.com")
+    assert (await ingest.post(f"/ping/{token}")).status_code == 200
+    before = await _stored(monitor_id)
+    count = await _ping_count(monitor_id)
+    ingest_app.state.limiter = PingRateLimiter(per_minute=60, burst=1)
+
+    def fail_open(*args: object, **kwargs: object) -> None:
+        raise AssertionError("rate limit opened a database session")
+
+    monkeypatch.setattr("services.ingest.main.session_factory", fail_open)
+    rejected = await ingest.post(f"/ping/{token}/start", params=[("rid", "nope")])
+    limited = await ingest.get(f"/ping/{token}/fail", params=[("rid", "")])
+    assert rejected.status_code == 400
+    assert rejected.text == "Invalid rid\n"
+    assert limited.status_code == 429
+    assert limited.text == "Too many pings\n"
+    assert limited.headers["content-type"].startswith("text/plain")
+
+    monkeypatch.undo()
+    assert await _stored(monitor_id) == before
+    assert await _ping_count(monitor_id) == count
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+async def test_unknown_token_with_a_valid_rid_is_404(
+    ingest: AsyncClient,
+    method: str,
+) -> None:
+    token = "not-a-real-ping-token-0123456789"
+    response = await ingest.request(
+        method,
+        f"/ping/{token}",
+        params={"rid": _SAMPLE_RID},
+    )
+    assert response.status_code == 404
+    assert response.text == "Ping token not found\n"
+    assert token not in response.text
+    async with session_factory() as session:
+        count = await session.scalar(select(func.count()).select_from(Ping))
+        assert count == 0
+
+
+class _Clock:
+    """Two pings land 2.0015 seconds apart, so the stored gap is 2001 ms."""
+
+    def __init__(self) -> None:
+        self._moment = datetime(2026, 3, 13, 14, 0, tzinfo=UTC)
+
+    def now(self, tz: timezone | None = None) -> datetime:
+        moment = self._moment
+        self._moment = moment + timedelta(seconds=2, microseconds=1500)
+        return moment
+
+
+@pytest.mark.parametrize(
+    ("start_method", "done_method", "path", "kind", "status"),
+    [
+        ("GET", "POST", "", "success", "up"),
+        ("POST", "GET", "/fail", "fail", "down"),
+    ],
+)
+async def test_get_and_post_store_an_uppercase_rid(
+    ingest: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    start_method: str,
+    done_method: str,
+    path: str,
+    kind: str,
+    status: str,
+) -> None:
+    raw = "550E8400-E29B-41D4-A716-446655440000"
+    rid = uuid.UUID(raw)
+    monkeypatch.setattr("services.ingest.main.datetime", _Clock())
+    monitor_id, token = await _new_monitor(
+        f"upper-{start_method}-{done_method}-{kind}@example.com"
+    )
+    started = await ingest.request(
+        start_method,
+        f"/ping/{token}/start",
+        params={"rid": raw},
+    )
+    finished = await ingest.request(
+        done_method,
+        f"/ping/{token}{path}",
+        params={"rid": raw},
+    )
+    assert started.status_code == 200
+    assert started.text == "ok\n"
+    assert finished.status_code == 200
+    assert finished.text == "ok\n"
+    runs = await _runs(monitor_id)
+    assert runs[0] == ("start", rid, None)
+    assert runs[1][0] == kind
+    assert runs[1][1] == rid
+    assert str(runs[1][1]) == raw.lower()
+    assert runs[1][2] == 2001
+    stored = await _stored(monitor_id)
+    assert stored["status"] == status
+    if status == "down":
+        assert await _open_incident_count(monitor_id) == 1
+
+
+async def test_log_stores_rid_without_changing_state(ingest: AsyncClient) -> None:
+    monitor_id, token = await _new_monitor("log-rid@example.com")
+    assert (await ingest.post(f"/ping/{token}")).status_code == 200
+    before = await _stored(monitor_id)
+    events = await _event_types(monitor_id)
+    assert await _open_incident_count(monitor_id) == 0
+    raw = "550E8400-E29B-41D4-A716-446655440000"
+    response = await ingest.post(
+        f"/ping/{token}/log",
+        params={"rid": raw},
+        content="still running",
+    )
+    assert response.status_code == 200
+    assert response.text == "ok\n"
+    assert response.headers["content-type"].startswith("text/plain")
+    assert await _stored(monitor_id) == before
+    assert await _event_types(monitor_id) == events
+    assert await _open_incident_count(monitor_id) == 0
+    assert await _runs(monitor_id) == [
+        ("success", None, None),
+        ("log", uuid.UUID(raw), None),
+    ]
+    assert (await _bodies(monitor_id))[1] == ("log", "still running")

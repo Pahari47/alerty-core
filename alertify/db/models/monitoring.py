@@ -4,6 +4,7 @@ import uuid
 from datetime import datetime
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     DateTime,
@@ -205,6 +206,7 @@ class Ping(Base):
     __table_args__ = (
         values_in("kind", PingKind, "kind"),
         Index("ix_pings_monitor_id_received_at", "monitor_id", "received_at"),
+        Index("ix_pings_monitor_id_rid_received_at", "monitor_id", "rid", "received_at"),
     )
 
     id: Mapped[uuid.UUID] = uuid_pk()
@@ -228,6 +230,16 @@ class Ping(Base):
         Text,
         nullable=True,
         comment="POST body kept for this ping. Null when the request had no body.",
+    )
+    rid: Mapped[uuid.UUID | None] = mapped_column(
+        PgUUID(as_uuid=True),
+        nullable=True,
+        comment="Optional run id in canonical form. Null when the ping sent none.",
+    )
+    duration_ms: Mapped[int | None] = mapped_column(
+        BigInteger,
+        nullable=True,
+        comment="Whole milliseconds from the paired start. Null when this ping has no pair.",
     )
     created_at: Mapped[datetime] = created_at_column()
     updated_at: Mapped[datetime] = updated_at_column()
