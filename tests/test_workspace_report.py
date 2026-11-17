@@ -297,7 +297,8 @@ async def test_new_workspace_report_is_off_and_only_an_owner_can_change_it(
     client: AsyncClient,
 ) -> None:
     created = await _signup_client(client)
-    assert set(created["workspace"]) == {"id", "name", "role"}
+    assert set(created["workspace"]) == {"id", "name", "role", "plan_name"}
+    assert created["workspace"]["plan_name"] == "Free"
     workspace_id = uuid.UUID(created["workspace"]["id"])
 
     fetched = await client.get("/v1/workspace")
