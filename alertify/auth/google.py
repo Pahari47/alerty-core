@@ -22,6 +22,7 @@ class GoogleClaims:
     email: str | None
     email_verified: bool
     name: str | None = None
+    picture: str | None = None
 
 
 def verify_google_id_token(credential: str, client_id: str) -> GoogleClaims:
@@ -41,11 +42,13 @@ def verify_google_id_token(credential: str, client_id: str) -> GoogleClaims:
     sub = verified.get("sub")
     email = verified.get("email")
     name = verified.get("name")
+    picture = verified.get("picture")
     return GoogleClaims(
         sub=sub if isinstance(sub, str) else None,
         email=email if isinstance(email, str) else None,
         email_verified=verified.get("email_verified") is True,
         name=name if isinstance(name, str) else None,
+        picture=picture if isinstance(picture, str) else None,
     )
 
 

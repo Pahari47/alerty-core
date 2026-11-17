@@ -96,6 +96,14 @@ class User(Base):
         not_blank("name", "name_not_blank"),
         null_or_not_blank("password_hash", "password_hash_not_blank"),
         null_or_not_blank("google_sub", "google_sub_not_blank"),
+        CheckConstraint(
+            "picture_url IS NULL OR ("
+            "picture_url = btrim(picture_url) "
+            "AND char_length(picture_url) > 0 "
+            "AND picture_url LIKE 'https://%'"
+            ")",
+            name="picture_url_https",
+        ),
     )
 
     id: Mapped[uuid.UUID] = uuid_pk()
@@ -111,6 +119,11 @@ class User(Base):
         nullable=True,
         unique=True,
         comment="Google subject (sub). Null until the user signs in with Google.",
+    )
+    picture_url: Mapped[str | None] = mapped_column(
+        String(2048),
+        nullable=True,
+        comment="Google profile image URL. Null for a password account.",
     )
     created_at: Mapped[datetime] = created_at_column()
     updated_at: Mapped[datetime] = updated_at_column()

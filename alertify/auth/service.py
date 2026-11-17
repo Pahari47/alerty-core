@@ -24,6 +24,7 @@ from alertify.workspaces import create_owner_workspace
 _MIN_PASSWORD_LENGTH = 8
 _MAX_PASSWORD_LENGTH = 128
 _MAX_NAME_LENGTH = 200
+_MAX_PICTURE_URL = 2048
 
 
 @dataclass(frozen=True)
@@ -36,6 +37,26 @@ class AuthContext:
 
 def normalize_email(email: str) -> str:
     return email.strip().lower()
+
+
+def google_picture_url(value: str | None) -> str | None:
+    """Keep a Google profile image only when it is a short https URL."""
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if (
+        not cleaned.startswith("https://")
+        or len(cleaned) > _MAX_PICTURE_URL
+        or any(character.isspace() for character in cleaned)
+    ):
+        return None
+    return cleaned
+
+
+def _remember_picture(user: User, claims: GoogleClaims) -> None:
+    picture = google_picture_url(claims.picture)
+    if picture is not None:
+        user.picture_url = picture
 
 
 async def signup(
@@ -91,6 +112,8 @@ async def sign_in_with_google(session: AsyncSession, claims: GoogleClaims) -> Au
     email = raw_email.lower()
     by_sub = await session.scalar(select(User).where(User.google_sub == sub))
     if by_sub is not None:
+        _remember_picture(by_sub, claims)
+        await session.flush()
         return await _existing_context(session, by_sub)
 
     by_email = await session.scalar(
@@ -107,6 +130,8 @@ async def sign_in_with_google(session: AsyncSession, claims: GoogleClaims) -> Au
                 if _constraint_name(exc) == "uq_users_google_sub":
                     raise GoogleAccountConflict from exc
                 raise
+        _remember_picture(by_email, claims)
+        await session.flush()
         return await _existing_context(session, by_email)
 
     user = User(
@@ -114,6 +139,7 @@ async def sign_in_with_google(session: AsyncSession, claims: GoogleClaims) -> Au
         name=_google_person_name(claims.name, email),
         password_hash=None,
         google_sub=sub,
+        picture_url=google_picture_url(claims.picture),
     )
     session.add(user)
     try:

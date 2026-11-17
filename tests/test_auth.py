@@ -49,6 +49,7 @@ def test_google_token_verification_does_not_call_google(monkeypatch: pytest.Monk
             "email": "ada@example.com",
             "email_verified": True,
             "name": "Ada",
+            "picture": "https://lh3.googleusercontent.com/a/ada",
         }
 
     monkeypatch.setattr("alertify.auth.google.id_token.verify_oauth2_token", fake_verify)
@@ -58,6 +59,7 @@ def test_google_token_verification_does_not_call_google(monkeypatch: pytest.Monk
         email="ada@example.com",
         email_verified=True,
         name="Ada",
+        picture="https://lh3.googleusercontent.com/a/ada",
     )
 
 
@@ -147,7 +149,8 @@ async def test_signup_stores_hash_creates_owner_workspace_and_cookie(
     assert response.status_code == 201
     body = response.json()
     assert set(body) == {"user", "workspace"}
-    assert set(body["user"]) == {"id", "email", "name"}
+    assert set(body["user"]) == {"id", "email", "name", "picture_url"}
+    assert body["user"]["picture_url"] is None
     assert set(body["workspace"]) == {"id", "name", "role", "plan_name"}
     assert body["user"]["email"] == "ada@example.com"
     assert body["user"]["name"] == "Ada"
@@ -177,6 +180,7 @@ async def test_signup_stores_hash_creates_owner_workspace_and_cookie(
     assert user.password_hash.startswith("$argon2id$")
     assert password_matches(_PASSWORD, user.password_hash)
     assert user.google_sub is None
+    assert user.picture_url is None
     membership = await _memberships()
     assert membership == [("owner", "Ada's workspace")]
 
@@ -292,6 +296,7 @@ async def test_google_new_user_then_same_sub_does_not_create_another_workspace(
         email="pat.doe@example.com",
         email_verified=True,
         name="   ",
+        picture="https://lh3.googleusercontent.com/a/pat",
     )
     first = await client.post("/v1/auth/google", json={"credential": "new"})
     assert first.status_code == 200
@@ -312,6 +317,8 @@ async def test_google_new_user_then_same_sub_does_not_create_another_workspace(
     assert user is not None
     assert user.password_hash is None
     assert user.google_sub == "sub-pat"
+    assert user.picture_url == "https://lh3.googleusercontent.com/a/pat"
+    assert body["user"]["picture_url"] == "https://lh3.googleusercontent.com/a/pat"
     assert await _counts() == {"users": 1, "workspaces": 1, "memberships": 1}
 
     google_identities["again"] = GoogleClaims(
@@ -319,6 +326,7 @@ async def test_google_new_user_then_same_sub_does_not_create_another_workspace(
         email="other@example.com",
         email_verified=True,
         name="Someone Else",
+        picture="http://example.com/not-https",
     )
     async with _open_client() as other:
         second = await other.post("/v1/auth/google", json={"credential": "again"})
@@ -326,6 +334,7 @@ async def test_google_new_user_then_same_sub_does_not_create_another_workspace(
     assert second.json()["user"]["id"] == body["user"]["id"]
     assert second.json()["user"]["email"] == "pat.doe@example.com"
     assert second.json()["user"]["name"] == "pat.doe"
+    assert second.json()["user"]["picture_url"] == "https://lh3.googleusercontent.com/a/pat"
     assert second.json()["workspace"]["id"] == body["workspace"]["id"]
     assert await _counts() == {"users": 1, "workspaces": 1, "memberships": 1}
 

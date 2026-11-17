@@ -71,6 +71,7 @@ erDiagram
         string name
         string password_hash "nullable"
         string google_sub UK "nullable"
+        string picture_url "nullable"
         timestamptz created_at
         timestamptz updated_at
     }

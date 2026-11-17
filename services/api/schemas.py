@@ -50,6 +50,7 @@ class UserResponse(BaseModel):
     id: uuid.UUID
     email: str
     name: str
+    picture_url: str | None = None
 
 
 class WorkspaceResponse(BaseModel):
@@ -70,6 +71,7 @@ def to_auth_response(context: AuthContext) -> AuthResponse:
             id=context.user.id,
             email=context.user.email,
             name=context.user.name,
+            picture_url=context.user.picture_url,
         ),
         workspace=WorkspaceResponse(
             id=context.workspace.id,
