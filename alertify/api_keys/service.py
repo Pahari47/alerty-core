@@ -18,7 +18,7 @@ from alertify.api_keys.errors import (
     ApiKeyNotFound,
     InvalidApiKey,
 )
-from alertify.auth.service import AuthContext
+from alertify.auth.service import AuthContext, _context
 from alertify.db.models.enums import MemberRole
 from alertify.db.models.identity import ApiKey, User, Workspace, WorkspaceMember
 
@@ -101,8 +101,9 @@ async def authenticate_api_key(
 ) -> AuthContext | None:
     """Return the key's workspace context, or None.
 
-    A missing key and a revoked key both return None. On success,
-    ``last_used_at`` is set and flushed. The caller commits that update.
+    A missing key, a revoked key, and a missing plan all return None.
+    On success, ``last_used_at`` is set and flushed. The caller commits
+    that update.
     """
     if not isinstance(raw_key, str) or not raw_key:
         return None
@@ -123,9 +124,12 @@ async def authenticate_api_key(
     if acted is None:
         return None
     user, role = acted
+    context = await _context(session, user, workspace, role)
+    if context is None:
+        return None
     api_key.last_used_at = now
     await session.flush()
-    return AuthContext(user=user, workspace=workspace, role=role)
+    return context
 
 
 async def _acting_member(

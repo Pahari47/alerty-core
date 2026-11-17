@@ -18,6 +18,7 @@ from alertify.auth.google import GoogleClaims
 from alertify.auth.passwords import hash_password, password_matches
 from alertify.db.models.enums import MemberRole
 from alertify.db.models.identity import User, Workspace, WorkspaceMember
+from alertify.db.models.plan import Plan
 from alertify.workspaces import create_owner_workspace
 
 _MIN_PASSWORD_LENGTH = 8
@@ -30,6 +31,7 @@ class AuthContext:
     user: User
     workspace: Workspace
     role: str
+    plan_name: str
 
 
 def normalize_email(email: str) -> str:
@@ -63,7 +65,7 @@ async def signup(
         raise
 
     workspace, membership = await create_owner_workspace(session, user)
-    return AuthContext(user=user, workspace=workspace, role=membership.role)
+    return await _require_context(session, user, workspace, membership.role)
 
 
 async def login(session: AsyncSession, email: str, password: str) -> AuthContext:
@@ -121,7 +123,7 @@ async def sign_in_with_google(session: AsyncSession, claims: GoogleClaims) -> Au
             raise GoogleAccountConflict from exc
         raise
     workspace, membership = await create_owner_workspace(session, user)
-    return AuthContext(user=user, workspace=workspace, role=membership.role)
+    return await _require_context(session, user, workspace, membership.role)
 
 
 async def load_user_context(
@@ -149,11 +151,40 @@ async def load_user_context(
     if row is None:
         return None
     user, workspace, membership = row
-    return AuthContext(user=user, workspace=workspace, role=membership.role)
+    return await _context(session, user, workspace, membership.role)
 
 
 async def _existing_context(session: AsyncSession, user: User) -> AuthContext:
     context = await load_user_context(session, user.id)
+    if context is None:
+        raise InvalidCredentials
+    return context
+
+
+async def _context(
+    session: AsyncSession,
+    user: User,
+    workspace: Workspace,
+    role: str,
+) -> AuthContext | None:
+    """Context for this workspace, or None when its plan row is missing.
+
+    A missing plan is the same failure as a workspace that cannot be loaded:
+    the caller gets no context, and does not get an empty plan name.
+    """
+    plan_name = await session.scalar(select(Plan.name).where(Plan.id == workspace.plan_id))
+    if plan_name is None:
+        return None
+    return AuthContext(user=user, workspace=workspace, role=role, plan_name=plan_name)
+
+
+async def _require_context(
+    session: AsyncSession,
+    user: User,
+    workspace: Workspace,
+    role: str,
+) -> AuthContext:
+    context = await _context(session, user, workspace, role)
     if context is None:
         raise InvalidCredentials
     return context

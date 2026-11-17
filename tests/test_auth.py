@@ -11,10 +11,10 @@ from httpx import AsyncClient
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
-from alertify.auth.errors import GoogleTokenError
+from alertify.auth.errors import GoogleTokenError, InvalidCredentials
 from alertify.auth.google import GoogleClaims, verify_google_id_token
 from alertify.auth.passwords import password_matches
-from alertify.auth.service import load_user_context, signup
+from alertify.auth.service import _context, _require_context, load_user_context, signup
 from alertify.auth.tokens import issue_token
 from alertify.config import settings
 from alertify.db.models.enums import MemberRole
@@ -148,11 +148,12 @@ async def test_signup_stores_hash_creates_owner_workspace_and_cookie(
     body = response.json()
     assert set(body) == {"user", "workspace"}
     assert set(body["user"]) == {"id", "email", "name"}
-    assert set(body["workspace"]) == {"id", "name", "role"}
+    assert set(body["workspace"]) == {"id", "name", "role", "plan_name"}
     assert body["user"]["email"] == "ada@example.com"
     assert body["user"]["name"] == "Ada"
     assert body["workspace"]["name"] == "Ada's workspace"
     assert body["workspace"]["role"] == "owner"
+    assert body["workspace"]["plan_name"] == "Free"
     assert _PASSWORD not in response.text
     assert "password_hash" not in response.text
     assert "google_sub" not in response.text
@@ -301,6 +302,7 @@ async def test_google_new_user_then_same_sub_does_not_create_another_workspace(
         "id": body["workspace"]["id"],
         "name": "pat.doe's workspace",
         "role": "owner",
+        "plan_name": "Free",
     }
     _assert_session_cookie(first, secure=False)
     me = await client.get("/v1/auth/me")
@@ -509,6 +511,7 @@ async def test_load_prefers_owner_then_oldest_membership() -> None:
         preferred = await load_user_context(session, created.user.id)
         assert preferred is not None
         assert preferred.role == "owner"
+        assert preferred.plan_name == "Free"
         assert preferred.workspace.id == created.workspace.id
 
         older_owner_id = uuid.uuid4()
@@ -525,7 +528,22 @@ async def test_load_prefers_owner_then_oldest_membership() -> None:
         preferred = await load_user_context(session, created.user.id)
         assert preferred is not None
         assert preferred.role == "owner"
+        assert preferred.plan_name == "Free"
         assert preferred.workspace.id == older_owner_id
+        await session.rollback()
+
+
+async def test_missing_plan_does_not_invent_a_name() -> None:
+    async with session_factory() as session:
+        created = await signup(session, "Ada", "ada@example.com", _PASSWORD)
+        workspace = Workspace(
+            id=uuid.uuid4(),
+            name="Orphan",
+            plan_id=uuid.uuid4(),
+        )
+        assert await _context(session, created.user, workspace, created.role) is None
+        with pytest.raises(InvalidCredentials):
+            await _require_context(session, created.user, workspace, created.role)
         await session.rollback()
 
 

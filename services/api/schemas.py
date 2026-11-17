@@ -56,6 +56,7 @@ class WorkspaceResponse(BaseModel):
     id: uuid.UUID
     name: str
     role: str
+    plan_name: str
 
 
 class AuthResponse(BaseModel):
@@ -74,5 +75,6 @@ def to_auth_response(context: AuthContext) -> AuthResponse:
             id=context.workspace.id,
             name=context.workspace.name,
             role=context.role,
+            plan_name=context.plan_name,
         ),
     )
