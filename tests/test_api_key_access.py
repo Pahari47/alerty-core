@@ -231,6 +231,7 @@ async def test_read_only_key_lists_monitors_and_incidents_without_ping_url(
         channels = await bearer.get("/v1/channels", headers=headers)
         assert channels.status_code == 200
         assert channels.json()[0]["name"] == "Mail"
+        assert channels.json()[0]["alert_mode"] == "down_and_recovery"
 
         pings = await bearer.get(
             f"/v1/monitors/{slugged_body['id']}/pings",

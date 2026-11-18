@@ -3,6 +3,7 @@
 from alertify.db.models.delivery import Channel, Event, Notification, NotificationAttempt
 from alertify.db.models.plan import Plan
 from alertify.db.models.enums import (
+    AlertMode,
     ApiKeyAccess,
     BadgeKind,
     ChannelType,
@@ -32,6 +33,7 @@ from alertify.db.models.monitoring import (
 )
 
 __all__ = [
+    "AlertMode",
     "ApiKey",
     "ApiKeyAccess",
     "Badge",

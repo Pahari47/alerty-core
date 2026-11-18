@@ -28,6 +28,7 @@ from alertify.db.base import (
     workspace_fk,
 )
 from alertify.db.models.enums import (
+    AlertMode,
     ChannelType,
     EventType,
     NotificationAttemptStatus,
@@ -45,6 +46,7 @@ class Channel(Base):
     __table_args__ = (
         not_blank("name", "name_not_blank"),
         values_in("type", ChannelType, "type"),
+        values_in("alert_mode", AlertMode, "alert_mode"),
         CheckConstraint("jsonb_typeof(config) = 'object'", name="config_object"),
     )
 
@@ -61,6 +63,13 @@ class Channel(Base):
         Boolean,
         nullable=False,
         server_default=text("true"),
+    )
+    alert_mode: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default=AlertMode.DOWN_AND_RECOVERY.value,
+        server_default=sql_string(AlertMode.DOWN_AND_RECOVERY.value),
+        comment="down_and_recovery or down_only. Existing channels stay down_and_recovery.",
     )
     created_at: Mapped[datetime] = created_at_column()
     updated_at: Mapped[datetime] = updated_at_column()

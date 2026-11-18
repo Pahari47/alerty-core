@@ -13,7 +13,12 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from alertify.db.models.delivery import Channel, Event, Notification, NotificationAttempt
-from alertify.db.models.enums import EventType, NotificationAttemptStatus, NotificationStatus
+from alertify.db.models.enums import (
+    AlertMode,
+    EventType,
+    NotificationAttemptStatus,
+    NotificationStatus,
+)
 from alertify.db.models.monitoring import Monitor
 from alertify.monitors.channels import channels_for_alert
 from alertify.notifications.errors import DeliveryError
@@ -32,9 +37,11 @@ async def enqueue_one(session: AsyncSession, now: datetime) -> Event | None:
     The monitor's resulting channel set is read now. No attached group and a
     set that was never replaced alerts every enabled channel in that workspace.
     Otherwise each distinct enabled channel stored on the monitor or currently
-    in an attached group gets one pending row. An event with none is marked
-    processed and returned. Returns None when nothing is waiting. Does not
-    select an event that already has notifications.
+    in an attached group is eligible. A down event inserts one pending row for
+    every eligible channel. A recovery event inserts a row only when that
+    channel's alert_mode is down_and_recovery. An event with none left is
+    marked processed and returned. Returns None when nothing is waiting. Does
+    not select an event that already has notifications.
     """
     moment = _require_aware(now)
     already_queued = (
@@ -58,6 +65,12 @@ async def enqueue_one(session: AsyncSession, now: datetime) -> Event | None:
     if event is None:
         return None
     channels = await channels_for_alert(session, event.workspace_id, event.monitor_id)
+    if event.type == EventType.MONITOR_RECOVERED.value:
+        channels = [
+            channel
+            for channel in channels
+            if channel.alert_mode == AlertMode.DOWN_AND_RECOVERY.value
+        ]
     if not channels:
         event.processed_at = moment
         await session.flush()

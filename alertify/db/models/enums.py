@@ -69,6 +69,11 @@ class ChannelType(StrEnum):
     WEBHOOK = "webhook"
 
 
+class AlertMode(StrEnum):
+    DOWN_AND_RECOVERY = "down_and_recovery"
+    DOWN_ONLY = "down_only"
+
+
 class EventType(StrEnum):
     PING_RECEIVED = "ping.received"
     MONITOR_DOWN = "monitor.down"

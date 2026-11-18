@@ -52,6 +52,7 @@ async def create_channel_route(
             type=body.type,
             config=body.config,
             enabled=body.enabled,
+            alert_mode=body.alert_mode,
         )
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
@@ -132,6 +133,8 @@ def _updates(body: ChannelUpdateRequest) -> dict[str, object]:
         updates["enabled"] = body.enabled
     if "type" in fields:
         updates["channel_type"] = body.type
+    if "alert_mode" in fields:
+        updates["alert_mode"] = body.alert_mode
     return updates
 
 

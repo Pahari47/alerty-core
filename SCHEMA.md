@@ -176,6 +176,7 @@ erDiagram
         string type
         jsonb config
         bool enabled
+        string alert_mode
         timestamptz created_at
         timestamptz updated_at
     }
