@@ -68,6 +68,7 @@ class ChannelType(StrEnum):
     TELEGRAM = "telegram"
     WEBHOOK = "webhook"
     DISCORD = "discord"
+    NTFY = "ntfy"
 
 
 class AlertMode(StrEnum):
