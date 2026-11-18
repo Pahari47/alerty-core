@@ -16,6 +16,7 @@ class ProjectNameRequest(BaseModel):
 class ProjectResponse(BaseModel):
     id: uuid.UUID
     name: str
+    ping_key: str
     created_at: datetime
     updated_at: datetime
     badge_token: str
@@ -23,9 +24,11 @@ class ProjectResponse(BaseModel):
 
 
 def to_project_response(project: Project, badge_token: str) -> ProjectResponse:
+    """Include the ping key so the project page can show it. Do not log it."""
     return ProjectResponse(
         id=project.id,
         name=project.name,
+        ping_key=project.ping_key,
         created_at=project.created_at,
         updated_at=project.updated_at,
         badge_token=badge_token,

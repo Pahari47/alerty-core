@@ -2,18 +2,34 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
+from datetime import datetime, timezone
 
+import pytest
 from httpx import AsyncClient
 from sqlalchemy import func, select
 
+from alertify.auth.service import signup
 from alertify.config import settings
-from alertify.db.models.monitoring import Monitor, Project
+from alertify.db.models.monitoring import Badge, Monitor, Project
 from alertify.db.session import session_factory
+from alertify.monitors import create_monitor
+from alertify.projects import create_project
 from tests.conftest import _open_client
 
+UTC = timezone.utc
+
 _PASSWORD = "correct-horse"
-_KEYS = {"id", "name", "created_at", "updated_at", "badge_token", "badge_url"}
+_KEYS = {
+    "id",
+    "name",
+    "ping_key",
+    "created_at",
+    "updated_at",
+    "badge_token",
+    "badge_url",
+}
 _INTERVAL = {"type": "interval", "every": 30, "unit": "minutes"}
 
 
@@ -68,6 +84,11 @@ async def test_create_list_rename_and_delete(client: AsyncClient) -> None:
         assert len(body["badge_token"]) >= 32
         assert body["badge_url"] == _badge_url(body["badge_token"])
         assert "?" not in body["badge_url"]
+        assert isinstance(body["ping_key"], str)
+        assert len(body["ping_key"]) >= 32
+        assert body["ping_key"] != body["badge_token"]
+        assert body["ping_key"] not in body["badge_url"]
+    assert len({body["ping_key"] for body in bodies}) == len(bodies)
     assert bodies[0]["name"] == "Bravo"
     bravo_id, alpha_id, same_a, same_b = (body["id"] for body in bodies)
 
@@ -81,6 +102,7 @@ async def test_create_list_rename_and_delete(client: AsyncClient) -> None:
     assert renamed.status_code == 200
     assert renamed.json()["name"] == "Zulu"
     assert renamed.json()["id"] == bravo_id
+    assert renamed.json()["ping_key"] == bodies[0]["ping_key"]
     listed = await client.get("/v1/projects")
     assert [row["name"] for row in listed.json()] == ["Alpha", "Same", "Same", "Zulu"]
 
@@ -170,6 +192,78 @@ async def test_blank_project_name_inserts_nothing(client: AsyncClient) -> None:
         assert response.json() == {"detail": "Name must be between 1 and 200 characters."}
     assert await _count(Project) == 1
     assert (await client.get("/v1/projects")).json()[0]["name"] == wide
+
+
+async def test_delete_project_clears_monitor_slugs(client: AsyncClient) -> None:
+    await _signup(client)
+    project = await client.post("/v1/projects", json={"name": "Ops"})
+    assert project.status_code == 201
+    project_id = project.json()["id"]
+    created = await client.post(
+        "/v1/monitors",
+        json=_monitor(name="Backup", project_id=project_id, slug="database-backup"),
+    )
+    assert created.status_code == 201
+    monitor_id = created.json()["id"]
+    assert created.json()["slug"] == "database-backup"
+    assert created.json()["slug_ping_url"] is not None
+
+    deleted = await client.delete(f"/v1/projects/{project_id}")
+    assert deleted.status_code == 204
+    fetched = await client.get(f"/v1/monitors/{monitor_id}")
+    assert fetched.status_code == 200
+    assert fetched.json()["project_id"] is None
+    assert fetched.json()["slug"] is None
+    assert fetched.json()["slug_ping_url"] is None
+    async with session_factory() as session:
+        monitor = await session.get(Monitor, uuid.UUID(monitor_id))
+        assert monitor is not None
+        assert monitor.project_id is None
+        assert monitor.slug is None
+
+
+async def test_ping_key_skips_existing_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with session_factory() as session:
+        owner = await signup(session, "Ada", "ping-key@example.com", _PASSWORD)
+        monitor = await create_monitor(
+            session,
+            owner.workspace.id,
+            name="One",
+            grace_period_seconds=300,
+            project_id=None,
+            tags=[],
+            schedule=_INTERVAL,
+            now=datetime(2026, 1, 1, tzinfo=UTC),
+        )
+        first = await create_project(session, owner.workspace.id, "One")
+        badge = await session.scalar(select(Badge).where(Badge.project_id == first.id))
+        assert badge is not None
+        fresh = "p" * 43
+        # Three taken secrets, the key that sticks, then the new project's badge.
+        issued = iter([monitor.ping_token, badge.token, first.ping_key, fresh, "q" * 43])
+
+        def token_urlsafe(nbytes: int) -> str:
+            assert nbytes == 32
+            return next(issued)
+
+        monkeypatch.setattr("alertify.projects.service.secrets.token_urlsafe", token_urlsafe)
+        second = await create_project(session, owner.workspace.id, "Two")
+        assert second.ping_key == fresh
+        assert second.ping_key not in {monitor.ping_token, badge.token, first.ping_key}
+        await session.commit()
+
+
+async def test_ping_key_is_not_logged(
+    client: AsyncClient,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    await _signup(client)
+    with caplog.at_level(logging.DEBUG):
+        created = await client.post("/v1/projects", json={"name": "Ops"})
+    assert created.status_code == 201
+    key = created.json()["ping_key"]
+    assert isinstance(key, str)
+    assert key not in caplog.text
 
 
 async def test_projects_require_a_session() -> None:

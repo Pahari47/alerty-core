@@ -10,11 +10,23 @@ from alertify.badges import MonitorBadgeLink
 from alertify.config import settings
 from alertify.db.models.enums import ScheduleType
 from alertify.db.models.monitoring import Incident, Monitor, Ping
+from alertify.monitors.slug import is_legal_slug
 from services.api.badge_drawing import badge_url_for
 
 _SECONDS_PER_HOUR = 3600
 _SECONDS_PER_MINUTE = 60
 _DESCRIPTION_MAX = 2000
+
+
+def _clean_slug(value: str | None) -> str | None:
+    """Keep a legal slug. Null stays null. Anything else is invalid."""
+    if value is None:
+        return None
+    if not is_legal_slug(value):
+        raise ValueError(
+            "Slug must be 1 to 100 characters: lowercase letters, digits, underscores, and hyphens."
+        )
+    return value
 
 
 def _clean_description(value: str | None) -> str | None:
@@ -37,11 +49,17 @@ class MonitorCreateRequest(BaseModel):
     schedule: dict[str, Any]
     only_post: bool = False
     description: str | None = None
+    slug: str | None = None
 
     @field_validator("description")
     @classmethod
     def _description(cls, value: str | None) -> str | None:
         return _clean_description(value)
+
+    @field_validator("slug")
+    @classmethod
+    def _slug(cls, value: str | None) -> str | None:
+        return _clean_slug(value)
 
 
 class MonitorUpdateRequest(BaseModel):
@@ -52,11 +70,17 @@ class MonitorUpdateRequest(BaseModel):
     schedule: dict[str, Any] | None = None
     only_post: bool = False
     description: str | None = None
+    slug: str | None = None
 
     @field_validator("description")
     @classmethod
     def _description(cls, value: str | None) -> str | None:
         return _clean_description(value)
+
+    @field_validator("slug")
+    @classmethod
+    def _slug(cls, value: str | None) -> str | None:
+        return _clean_slug(value)
 
 
 class MonitorChannelsRequest(BaseModel):
@@ -97,6 +121,8 @@ class MonitorResponse(BaseModel):
     schedule: ScheduleResponse
     ping_token: str
     ping_url: str
+    slug: str | None
+    slug_ping_url: str | None
     next_expected_at: datetime | None
     last_ping_at: datetime | None
     created_at: datetime
@@ -115,12 +141,16 @@ def to_monitor_response(
     channel_ids: list[uuid.UUID],
     link: MonitorBadgeLink,
     running: bool,
+    ping_key: str | None,
 ) -> MonitorResponse:
     """A monitor that has never had its set replaced reports no channel ids.
 
     ``running`` is supplied by the caller. It is not a column on the monitor.
+    ``slug_ping_url`` is null when the monitor has no slug. ``ping_key`` is
+    not logged.
     """
     stored = list(channel_ids) if monitor.channels_customized else []
+    slug = monitor.slug
     return MonitorResponse(
         id=monitor.id,
         name=monitor.name,
@@ -132,6 +162,8 @@ def to_monitor_response(
         schedule=_schedule_response(monitor),
         ping_token=monitor.ping_token,
         ping_url=ping_url_for(monitor.ping_token),
+        slug=slug,
+        slug_ping_url=slug_ping_url_for(ping_key, slug) if slug is not None and ping_key else None,
         next_expected_at=monitor.next_expected_at,
         last_ping_at=monitor.last_ping_at,
         created_at=monitor.created_at,
@@ -185,10 +217,19 @@ def to_incident_response(incident: Incident) -> IncidentResponse:
 
 def ping_url_for(token: str) -> str:
     """Join the configured base and the token, dropping one trailing slash."""
+    return f"{_ping_base()}/{token}"
+
+
+def slug_ping_url_for(ping_key: str, slug: str) -> str:
+    """Join the ping base, the project ping key, and the slug."""
+    return f"{_ping_base()}/{ping_key}/{slug}"
+
+
+def _ping_base() -> str:
     base = settings.ping_base_url
     if base.endswith("/"):
         base = base[:-1]
-    return f"{base}/{token}"
+    return base
 
 
 def _schedule_response(monitor: Monitor) -> IntervalScheduleResponse | CronScheduleResponse:

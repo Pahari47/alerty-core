@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import secrets
 import uuid
 from datetime import datetime, timezone
 
@@ -38,6 +39,8 @@ _RESPONSE_KEYS = {
     "schedule",
     "ping_token",
     "ping_url",
+    "slug",
+    "slug_ping_url",
     "next_expected_at",
     "last_ping_at",
     "created_at",
@@ -130,7 +133,14 @@ async def _events(monitor_id: uuid.UUID) -> list[dict[str, object]]:
 async def _project(workspace_id: uuid.UUID, name: str) -> uuid.UUID:
     project_id = uuid.uuid4()
     async with session_factory() as session:
-        session.add(Project(id=project_id, workspace_id=workspace_id, name=name))
+        session.add(
+            Project(
+                id=project_id,
+                workspace_id=workspace_id,
+                name=name,
+                ping_key=secrets.token_urlsafe(32),
+            )
+        )
         await session.commit()
     return project_id
 
@@ -173,6 +183,12 @@ def _assert_monitor_body(body: dict[str, object]) -> None:
     assert isinstance(body["ping_token"], str)
     assert len(body["ping_token"]) >= 32
     assert body["ping_url"] == _ping_url(str(body["ping_token"]))
+    assert body["slug"] is None or isinstance(body["slug"], str)
+    if body["slug"] is None:
+        assert body["slug_ping_url"] is None
+    else:
+        assert isinstance(body["slug_ping_url"], str)
+        assert str(body["slug_ping_url"]).endswith("/" + str(body["slug"]))
     assert isinstance(body["badge_token"], str)
     assert len(str(body["badge_token"])) >= 32
     assert body["badge_token"] != body["ping_token"]
@@ -1252,3 +1268,94 @@ async def test_description_is_optional_and_patch_sets_or_clears_it(
     _assert_monitor_body(replaced.json())
     assert replaced.json()["description"] == _RUNBOOK
     assert replaced.json()["channels_customized"] is True
+
+
+def _slug_ping_url(ping_key: str, slug: str) -> str:
+    return f"{_ping_url(ping_key)}/{slug}"
+
+
+async def test_slug_is_optional_and_needs_a_project(client: AsyncClient) -> None:
+    await _signup(client)
+    project = await client.post("/v1/projects", json={"name": "Ops"})
+    assert project.status_code == 201
+    project_id = project.json()["id"]
+    key = project.json()["ping_key"]
+    assert isinstance(key, str)
+
+    bare = await client.post("/v1/monitors", json=_body(slug="database-backup"))
+    assert bare.status_code == 201
+    assert bare.json()["slug"] is None
+    assert bare.json()["slug_ping_url"] is None
+
+    named = await client.post(
+        "/v1/monitors",
+        json=_body(name="Backup", project_id=project_id, slug="database-backup"),
+    )
+    assert named.status_code == 201
+    body = named.json()
+    _assert_monitor_body(body)
+    assert body["slug"] == "database-backup"
+    assert body["slug_ping_url"] == _slug_ping_url(key, "database-backup")
+    monitor_id = body["id"]
+
+    duplicate = await client.post(
+        "/v1/monitors",
+        json=_body(name="Other", project_id=project_id, slug="database-backup"),
+    )
+    assert duplicate.status_code == 201
+    assert duplicate.json()["slug"] == "database-backup"
+    assert duplicate.json()["slug_ping_url"] == body["slug_ping_url"]
+
+    long_slug = "a" * 100
+    long = await client.post(
+        "/v1/monitors",
+        json=_body(name="Long", project_id=project_id, slug=long_slug),
+    )
+    assert long.status_code == 201
+    assert long.json()["slug"] == long_slug
+
+    before = await _count(Monitor)
+    rejected_bare = await client.post("/v1/monitors", json=_body(slug="Bad"))
+    assert rejected_bare.status_code == 422
+    for illegal in ("Bad", "has space", "a" * 101, "foo.bar", ""):
+        rejected = await client.post(
+            "/v1/monitors",
+            json=_body(name="Illegal", project_id=project_id, slug=illegal),
+        )
+        patched = await client.patch(f"/v1/monitors/{monitor_id}", json={"slug": illegal})
+        assert rejected.status_code == 422
+        assert patched.status_code == 422
+    assert await _count(Monitor) == before
+
+    kept = await client.patch(f"/v1/monitors/{monitor_id}", json={"name": "Renamed"})
+    assert kept.status_code == 200
+    assert kept.json()["slug"] == "database-backup"
+    assert kept.json()["name"] == "Renamed"
+
+    cleared = await client.patch(f"/v1/monitors/{monitor_id}", json={"slug": None})
+    assert cleared.status_code == 200
+    assert cleared.json()["slug"] is None
+    assert cleared.json()["slug_ping_url"] is None
+
+    restored = await client.patch(
+        f"/v1/monitors/{monitor_id}",
+        json={"slug": "nightly_job"},
+    )
+    assert restored.status_code == 200
+    assert restored.json()["slug"] == "nightly_job"
+    assert restored.json()["slug_ping_url"] == _slug_ping_url(key, "nightly_job")
+
+    ungrouped = await client.patch(
+        f"/v1/monitors/{monitor_id}",
+        json={"project_id": None, "slug": "still-here"},
+    )
+    assert ungrouped.status_code == 200
+    assert ungrouped.json()["project_id"] is None
+    assert ungrouped.json()["slug"] is None
+    assert ungrouped.json()["slug_ping_url"] is None
+
+    listed = await client.get("/v1/monitors")
+    assert listed.status_code == 200
+    by_id = {row["id"]: row for row in listed.json()}
+    assert by_id[monitor_id]["slug"] is None
+    assert by_id[str(duplicate.json()["id"])]["slug"] == "database-backup"

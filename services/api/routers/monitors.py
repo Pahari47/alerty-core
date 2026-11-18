@@ -31,6 +31,7 @@ from alertify.monitors import (
 )
 from alertify.pings import list_pings
 from alertify.plans import PlanLimit
+from alertify.projects import ping_keys_for_projects
 from services.api.deps import get_session, get_workspace_context
 from services.api.monitor_schemas import (
     IncidentResponse,
@@ -75,6 +76,7 @@ async def create_monitor_route(
             now=now,
             only_post=body.only_post,
             description=body.description,
+            slug=body.slug,
         )
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
@@ -103,12 +105,14 @@ async def list_monitors_route(
     channel_ids = await channel_ids_by_monitor(session, monitors)
     links = await links_for_monitors(session, monitors)
     running = await running_by_monitor(session, context.workspace.id, monitors, now)
+    keys = await _ping_keys(session, context.workspace.id, monitors)
     return [
         to_monitor_response(
             monitor,
             channel_ids[monitor.id],
             links[monitor.id],
             running[monitor.id],
+            keys.get(monitor.project_id) if monitor.project_id is not None else None,
         )
         for monitor in monitors
     ]
@@ -265,7 +269,29 @@ async def _monitor_response(
     channel_ids = await list_monitor_channel_ids(session, workspace_id, monitor.id)
     links = await links_for_monitors(session, [monitor])
     running = await running_by_monitor(session, workspace_id, [monitor], now)
-    return to_monitor_response(monitor, channel_ids, links[monitor.id], running[monitor.id])
+    keys = await _ping_keys(session, workspace_id, [monitor])
+    ping_key = keys.get(monitor.project_id) if monitor.project_id is not None else None
+    return to_monitor_response(
+        monitor,
+        channel_ids,
+        links[monitor.id],
+        running[monitor.id],
+        ping_key,
+    )
+
+
+async def _ping_keys(
+    session: AsyncSession,
+    workspace_id: UUID,
+    monitors: list[Monitor],
+) -> dict[UUID, str]:
+    """Ping keys for monitors that have a slug. The key is not logged."""
+    project_ids = [
+        monitor.project_id
+        for monitor in monitors
+        if monitor.slug is not None and monitor.project_id is not None
+    ]
+    return await ping_keys_for_projects(session, workspace_id, project_ids)
 
 
 def _updates(body: MonitorUpdateRequest) -> dict[str, object]:
@@ -286,6 +312,8 @@ def _updates(body: MonitorUpdateRequest) -> dict[str, object]:
         updates["only_post"] = body.only_post
     if "description" in fields:
         updates["description"] = body.description
+    if "slug" in fields:
+        updates["slug"] = body.slug
     return updates
 
 

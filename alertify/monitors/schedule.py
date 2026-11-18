@@ -129,6 +129,26 @@ def smallest_cron_gap(schedule: CronSchedule, now: datetime) -> timedelta:
     return min(gaps)
 
 
+def interval_of_seconds(seconds: int) -> IntervalSchedule:
+    """An interval stored as whole seconds.
+
+    ``every`` and ``unit`` mirror the API when the length is a whole number of
+    minutes or hours. The stored value is ``interval_seconds``.
+    """
+    stored = _require_interval_seconds(seconds)
+    if stored % _SECONDS_PER_HOUR == 0:
+        return IntervalSchedule(
+            every=stored // _SECONDS_PER_HOUR,
+            unit="hours",
+            interval_seconds=stored,
+        )
+    return IntervalSchedule(
+        every=max(1, stored // _SECONDS_PER_MINUTE),
+        unit="minutes",
+        interval_seconds=stored,
+    )
+
+
 def interval_deadline(interval_seconds: int, origin: datetime, grace_seconds: int) -> datetime:
     """Return origin plus the interval and grace, as a UTC instant.
 

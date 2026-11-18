@@ -99,6 +99,7 @@ erDiagram
         uuid id PK
         uuid workspace_id FK
         string name
+        string ping_key UK
         timestamptz created_at
         timestamptz updated_at
     }
@@ -118,6 +119,7 @@ erDiagram
         bool channels_customized
         bool only_post
         text description "nullable"
+        string slug "nullable"
         string ping_token UK
         timestamptz next_expected_at "nullable"
         timestamptz last_ping_at "nullable"
@@ -230,6 +232,7 @@ erDiagram
 | api_keys | `ix_api_keys_created_by_user_id` | created_by_user_id |  |
 | api_keys | `ix_api_keys_workspace_id` | workspace_id |  |
 | projects | `pk_projects` | id | primary key |
+| projects | `uq_projects_ping_key` | ping_key | unique |
 | projects | `ix_projects_workspace_id` | workspace_id |  |
 | monitors | `pk_monitors` | id | primary key |
 | monitors | `uq_monitors_ping_token` | ping_token | unique |

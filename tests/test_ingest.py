@@ -16,7 +16,9 @@ from sqlalchemy import func, select
 from alertify.auth.service import signup
 from alertify.config import settings
 from alertify.db.models.delivery import Channel, Event
-from alertify.db.models.monitoring import Incident, Monitor, Ping
+from alertify.db.models.identity import Workspace
+from alertify.db.models.monitoring import Badge, Incident, Monitor, Ping
+from alertify.db.models.plan import Plan
 from alertify.db.session import session_factory
 from alertify.monitors import create_monitor
 from alertify.notifications import deliver_one, enqueue_one, send
@@ -794,7 +796,8 @@ async def test_log_stores_rid_without_changing_state(ingest: AsyncClient) -> Non
     assert (await _bodies(monitor_id))[1] == ("log", "still running")
 
 
-_BAD_EXIT_CODES = ("256", "nope", "-1", "+1", "1.5", "9" * 40, "00.0")
+# A legal slug is a slug URL, including 256, nope, and -1. These are not slugs.
+_BAD_EXIT_CODES = ("+1", "1.5", "00.0", "Bad", "foo.bar", "9" * 101)
 
 
 async def test_exit_code_zero_marks_up_and_moves_the_deadline(
@@ -1030,7 +1033,7 @@ async def test_bad_exit_code_records_nothing_and_does_not_read_the_monitor(
         assert empty.status_code == 400
         assert empty.text == "Invalid exit code\n"
         assert "secret-body" not in empty.text
-    unknown = await ingest.post("/ping/not-a-real-ping-token-0123456789/256")
+    unknown = await ingest.post("/ping/not-a-real-ping-token-0123456789/+1")
     assert unknown.status_code == 400
     assert unknown.text == "Invalid exit code\n"
 
@@ -1055,7 +1058,7 @@ async def test_invalid_exit_code_is_checked_after_the_rate_limit(
 
     monkeypatch.setattr("services.ingest.main.session_factory", fail_open)
     rejected = await ingest.post(
-        f"/ping/{token}/nope",
+        f"/ping/{token}/+1",
         params=[("rid", "nope")],
         content=b"secret-body",
     )
@@ -1239,7 +1242,7 @@ async def test_only_post_keeps_bad_rid_and_bad_exit_code(
             assert bad_rid.text == "Invalid rid\n"
         assert "secret-body" not in bad_rid.text
         assert token not in bad_rid.text
-        bad_code = await ingest.request(method, f"/ping/{token}/256")
+        bad_code = await ingest.request(method, f"/ping/{token}/+1")
         assert bad_code.status_code == 400
         if method == "HEAD":
             assert _head_length(bad_code) == len(b"Invalid exit code\n")
@@ -1289,3 +1292,448 @@ async def test_clearing_only_post_lets_get_record(ingest: AsyncClient) -> None:
     assert stored["status"] == "up"
     assert stored["last_ping_at"] is not None
     assert await _kinds(monitor_id) == ["success"]
+
+
+def _slug_ping_url(ping_key: str, slug: str) -> str:
+    base = settings.ping_base_url
+    if base.endswith("/"):
+        base = base[:-1]
+    return f"{base}/{ping_key}/{slug}"
+
+
+async def _rows(model: type) -> int:
+    async with session_factory() as session:
+        count = await session.scalar(select(func.count()).select_from(model))
+        return int(count or 0)
+
+
+async def _open_account(client: AsyncClient, email: str) -> None:
+    response = await client.post(
+        "/v1/auth/signup",
+        json={"name": "Ada", "email": email, "password": _PASSWORD},
+    )
+    assert response.status_code == 201
+
+
+async def _open_project(client: AsyncClient, name: str = "Ops") -> dict[str, object]:
+    response = await client.post("/v1/projects", json={"name": name})
+    assert response.status_code == 201
+    body = response.json()
+    assert isinstance(body, dict)
+    return body
+
+
+async def _open_monitor(client: AsyncClient, **overrides: object) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "name": "Nightly backup",
+        "grace_period_seconds": 300,
+        "schedule": _INTERVAL,
+    }
+    payload.update(overrides)
+    response = await client.post("/v1/monitors", json=payload)
+    assert response.status_code == 201, response.text
+    body = response.json()
+    assert isinstance(body, dict)
+    return body
+
+
+async def _set_monitor_cap(value: int) -> int:
+    async with session_factory() as session:
+        plan = await session.scalar(select(Plan).where(Plan.is_default.is_(True)))
+        assert plan is not None
+        previous = plan.max_monitors
+        plan.max_monitors = value
+        await session.commit()
+        return previous
+
+
+async def test_slug_create_then_later_post_and_token_ping(
+    client: AsyncClient,
+    ingest: AsyncClient,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    await _open_account(client, "slug-create@example.com")
+    project = await _open_project(client)
+    key = str(project["ping_key"])
+    project_id = str(project["id"])
+    with caplog.at_level(logging.DEBUG):
+        created = await ingest.post(
+            f"/ping/{key}/database-backup",
+            params={"create": "1"},
+            content=b"done",
+        )
+    assert created.status_code == 201
+    assert created.text == "ok\n"
+    assert created.headers["content-type"].startswith("text/plain")
+    assert key not in created.text
+    logged = "\n".join(
+        record.getMessage()
+        for record in caplog.records
+        if record.name.startswith(("services.", "alertify."))
+    )
+    assert key not in logged
+    assert await _rows(Monitor) == 1
+    monitor_id = uuid.UUID((await client.get("/v1/monitors")).json()[0]["id"])
+    async with session_factory() as session:
+        monitor = await session.get(Monitor, monitor_id)
+        assert monitor is not None
+        workspace = await session.get(Workspace, monitor.workspace_id)
+        assert workspace is not None
+        plan = await session.get(Plan, workspace.plan_id)
+        assert plan is not None
+        badge = await session.scalar(select(Badge).where(Badge.monitor_id == monitor.id))
+        assert badge is not None
+        assert monitor.name == "database-backup"
+        assert monitor.slug == "database-backup"
+        assert str(monitor.project_id) == project_id
+        assert monitor.status == "up"
+        assert monitor.grace_period_seconds == 300
+        assert monitor.interval_seconds == plan.min_interval_seconds
+        assert monitor.schedule_type == "interval"
+        assert list(monitor.tags) == []
+        assert monitor.only_post is False
+        assert monitor.description is None
+        assert monitor.channels_customized is False
+        assert monitor.ping_token != key
+        assert badge.token != monitor.ping_token
+        assert badge.token != key
+        token = monitor.ping_token
+    listed = (await client.get(f"/v1/monitors/{monitor_id}")).json()
+    assert listed["slug_ping_url"] == _slug_ping_url(key, "database-backup")
+    assert listed["status"] == "up"
+    assert (await _bodies(monitor_id)) == [("success", "done")]
+
+    again = await ingest.post(f"/ping/{key}/database-backup")
+    assert again.status_code == 200
+    assert again.text == "ok\n"
+    with_create = await ingest.post(
+        f"/ping/{key}/database-backup",
+        params={"create": "1"},
+    )
+    assert with_create.status_code == 200
+    assert with_create.text == "ok\n"
+    assert await _rows(Monitor) == 1
+    assert (await client.get(f"/v1/monitors/{monitor_id}")).json()["status"] == "up"
+
+    by_token = await ingest.post(f"/ping/{token}")
+    assert by_token.status_code == 200
+    assert by_token.text == "ok\n"
+    assert await _ping_count(monitor_id) == 4
+    assert (await _stored(monitor_id))["status"] == "up"
+
+    head = await ingest.head(f"/ping/{key}/database-backup")
+    assert head.status_code == 200
+    assert _head_length(head) == len(b"ok\n")
+    assert await _ping_count(monitor_id) == 5
+
+
+async def test_ambiguous_slug_records_nothing(client: AsyncClient, ingest: AsyncClient) -> None:
+    await _open_account(client, "slug-ambiguous@example.com")
+    project = await _open_project(client)
+    key = str(project["ping_key"])
+    project_id = project["id"]
+    first = await _open_monitor(client, name="One", project_id=project_id, slug="database-backup")
+    second = await _open_monitor(client, name="Two", project_id=project_id, slug="database-backup")
+    assert first["slug_ping_url"] == second["slug_ping_url"]
+    assert await _rows(Monitor) == 2
+    assert await _rows(Ping) == 0
+
+    plain = await ingest.post(f"/ping/{key}/database-backup", content=b"secret-body")
+    created = await ingest.post(
+        f"/ping/{key}/database-backup",
+        params={"create": "1"},
+        content=b"secret-body",
+    )
+    assert plain.status_code == 409
+    assert plain.text == "Ambiguous slug\n"
+    assert plain.headers["content-type"].startswith("text/plain")
+    assert "secret-body" not in plain.text
+    assert key not in plain.text
+    assert created.status_code == 409
+    assert created.text == "Ambiguous slug\n"
+    assert await _rows(Monitor) == 2
+    assert await _rows(Ping) == 0
+    assert await _rows(Event) == 0
+
+
+async def test_same_slug_in_two_projects_is_not_ambiguous(
+    client: AsyncClient,
+    ingest: AsyncClient,
+) -> None:
+    await _open_account(client, "slug-projects@example.com")
+    alpha = await _open_project(client, "Alpha")
+    bravo = await _open_project(client, "Bravo")
+    left = await _open_monitor(
+        client,
+        name="Alpha job",
+        project_id=alpha["id"],
+        slug="database-backup",
+    )
+    right = await _open_monitor(
+        client,
+        name="Bravo job",
+        project_id=bravo["id"],
+        slug="database-backup",
+    )
+    alpha_ping = await ingest.post(f"/ping/{alpha['ping_key']}/database-backup")
+    bravo_ping = await ingest.post(f"/ping/{bravo['ping_key']}/database-backup")
+    assert alpha_ping.status_code == 200
+    assert bravo_ping.status_code == 200
+    assert (await client.get(f"/v1/monitors/{left['id']}")).json()["status"] == "up"
+    assert (await client.get(f"/v1/monitors/{right['id']}")).json()["status"] == "up"
+    assert await _ping_count(uuid.UUID(str(left["id"]))) == 1
+    assert await _ping_count(uuid.UUID(str(right["id"]))) == 1
+    assert await _rows(Monitor) == 2
+
+
+async def test_slug_create_at_monitor_cap_records_nothing(
+    client: AsyncClient,
+    ingest: AsyncClient,
+) -> None:
+    await _open_account(client, "slug-cap@example.com")
+    project = await _open_project(client)
+    key = str(project["ping_key"])
+    await _open_monitor(client, name="Already here", project_id=project["id"])
+    assert await _rows(Monitor) == 1
+    assert await _rows(Ping) == 0
+    previous = await _set_monitor_cap(1)
+    try:
+        rejected = await ingest.post(
+            f"/ping/{key}/database-backup",
+            params={"create": "1"},
+            content=b"secret-body",
+        )
+    finally:
+        await _set_monitor_cap(previous)
+    assert rejected.status_code == 400
+    assert rejected.text == "Plan monitor limit is 1.\n"
+    assert rejected.headers["content-type"].startswith("text/plain")
+    assert "secret-body" not in rejected.text
+    assert key not in rejected.text
+    assert await _rows(Monitor) == 1
+    assert await _rows(Ping) == 0
+    listed = (await client.get("/v1/monitors")).json()
+    assert [row["name"] for row in listed] == ["Already here"]
+    assert listed[0]["slug"] is None
+
+
+async def test_slug_only_post_ignores_reads(client: AsyncClient, ingest: AsyncClient) -> None:
+    await _open_account(client, "slug-only-post@example.com")
+    project = await _open_project(client)
+    key = str(project["ping_key"])
+    monitor = await _open_monitor(
+        client,
+        project_id=project["id"],
+        slug="database-backup",
+        only_post=True,
+    )
+    monitor_id = uuid.UUID(str(monitor["id"]))
+    for method, path in (
+        ("GET", ""),
+        ("HEAD", ""),
+        ("GET", "/start"),
+        ("HEAD", "/fail"),
+        ("GET", "/0"),
+        ("HEAD", "/1"),
+    ):
+        response = await ingest.request(method, f"/ping/{key}/database-backup{path}")
+        assert response.status_code == 200
+        if method == "HEAD":
+            assert _head_length(response) == len(b"Only POST\n")
+        else:
+            assert response.text == "Only POST\n"
+    missing = await ingest.get(f"/ping/{key}/database-backup/log")
+    head_log = await ingest.head(f"/ping/{key}/database-backup/log")
+    assert missing.status_code == 405
+    assert head_log.status_code == 405
+    assert await _ping_count(monitor_id) == 0
+    assert (await _stored(monitor_id))["status"] == "new"
+    assert (await _stored(monitor_id))["last_ping_at"] is None
+
+    recorded = await ingest.post(f"/ping/{key}/database-backup", content=b"posted")
+    assert recorded.status_code == 200
+    assert recorded.text == "ok\n"
+    assert await _kinds(monitor_id) == ["success"]
+    assert (await _bodies(monitor_id)) == [("success", "posted")]
+    assert (await _stored(monitor_id))["status"] == "up"
+
+
+async def test_slug_bad_rid_does_not_look_up(
+    client: AsyncClient,
+    ingest: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _open_account(client, "slug-rid@example.com")
+    project = await _open_project(client)
+    key = str(project["ping_key"])
+    ingest_app.state.limiter = PingRateLimiter(per_minute=60, burst=200)
+
+    def fail_open(*args: object, **kwargs: object) -> None:
+        raise AssertionError("bad rid opened a database session")
+
+    monkeypatch.setattr("services.ingest.main.session_factory", fail_open)
+    for method, path in (
+        ("GET", ""),
+        ("POST", ""),
+        ("HEAD", "/start"),
+        ("POST", "/fail"),
+        ("POST", "/log"),
+        ("GET", "/0"),
+        ("POST", "/1"),
+    ):
+        response = await ingest.request(
+            method,
+            f"/ping/{key}/database-backup{path}",
+            params=[("rid", "nope")],
+            content=b"secret-body",
+        )
+        assert response.status_code == 400, path
+        if method == "HEAD":
+            assert _head_length(response) == len(b"Invalid rid\n")
+        else:
+            assert response.text == "Invalid rid\n"
+        assert "secret-body" not in response.text
+        assert key not in response.text
+    illegal = await ingest.post(
+        f"/ping/{key}/Not-Legal",
+        params=[("rid", "nope")],
+        content=b"secret-body",
+    )
+    assert illegal.status_code == 400
+    assert illegal.text == "Invalid exit code\n"
+    bad_code = await ingest.post(
+        f"/ping/{key}/database-backup/nope",
+        params=[("rid", "nope")],
+        content=b"secret-body",
+    )
+    assert bad_code.status_code == 400
+    assert bad_code.text == "Invalid exit code\n"
+    assert key not in bad_code.text
+
+    ingest_app.state.limiter = PingRateLimiter(per_minute=60, burst=1)
+    first = await ingest.post(f"/ping/{key}/database-backup", params=[("rid", "nope")])
+    second = await ingest.get(f"/ping/{key}/database-backup/start", params=[("rid", "")])
+    assert first.status_code == 400
+    assert first.text == "Invalid rid\n"
+    assert second.status_code == 429
+    assert second.text == "Too many pings\n"
+
+
+async def test_slug_start_fail_log_and_exit_code(
+    client: AsyncClient,
+    ingest: AsyncClient,
+) -> None:
+    await _open_account(client, "slug-routes@example.com")
+    project = await _open_project(client)
+    key = str(project["ping_key"])
+    monitor = await _open_monitor(client, project_id=project["id"], slug="database-backup")
+    monitor_id = uuid.UUID(str(monitor["id"]))
+    url = f"/ping/{key}/database-backup"
+    raw = "550E8400-E29B-41D4-A716-446655440000"
+    rid = uuid.UUID(raw)
+
+    started = await ingest.post(f"{url}/start", params={"rid": raw})
+    assert started.status_code == 200
+    assert started.text == "ok\n"
+    assert (await _stored(monitor_id))["status"] == "new"
+    logged = await ingest.post(f"{url}/log", content=b"still going")
+    assert logged.status_code == 200
+    missing = await ingest.get(f"{url}/log")
+    head_log = await ingest.head(f"{url}/log")
+    assert missing.status_code == 405
+    assert missing.text != "Invalid exit code\n"
+    assert head_log.status_code == 405
+    coded = await ingest.post(f"{url}/0", params={"rid": raw}, content=b"cleared")
+    assert coded.status_code == 200
+    failed = await ingest.post(f"{url}/fail", content=b"disk full")
+    assert failed.status_code == 200
+    exit_fail = await ingest.post(f"{url}/2", content=b"y" * (settings.ping_body_limit_bytes + 30))
+    assert exit_fail.status_code == 200
+    rows = await _coded(monitor_id)
+    assert [(row["kind"], row["exit_code"]) for row in rows] == [
+        ("start", None),
+        ("log", None),
+        ("success", 0),
+        ("fail", None),
+        ("fail", 2),
+    ]
+    assert rows[0]["rid"] == rid
+    assert rows[1]["body"] == "still going"
+    assert rows[1]["rid"] is None
+    assert rows[2]["rid"] == rid
+    assert rows[2]["body"] == "cleared"
+    assert rows[3]["exit_code"] is None
+    assert rows[3]["body"] == "disk full"
+    assert rows[4]["body"] == "y" * settings.ping_body_limit_bytes
+    assert (await _stored(monitor_id))["status"] == "down"
+    assert await _ping_count(monitor_id) == 5
+
+    absent = await ingest.post(f"/ping/{key}/missing-job")
+    repeated = await ingest.post(
+        f"/ping/{key}/missing-job",
+        params=[("create", "1"), ("create", "1")],
+    )
+    other = await ingest.post(f"/ping/{key}/missing-job", params={"create": "true"})
+    assert absent.status_code == 404
+    assert absent.text == "Slug not found\n"
+    assert repeated.status_code == 404
+    assert repeated.text == "Slug not found\n"
+    assert other.status_code == 404
+    assert other.text == "Slug not found\n"
+    unknown_key = "not-a-real-ping-key-0123456789abcdef"
+    unknown = await ingest.post(f"/ping/{unknown_key}/database-backup")
+    assert unknown.status_code == 404
+    assert unknown.text == "Ping key not found\n"
+    assert unknown_key not in unknown.text
+    assert await _rows(Monitor) == 1
+
+
+async def test_numeric_slug_is_success_and_token_exit_code_still_wins(
+    client: AsyncClient,
+    ingest: AsyncClient,
+) -> None:
+    await _open_account(client, "slug-zero@example.com")
+    project = await _open_project(client)
+    key = str(project["ping_key"])
+    monitor = await _open_monitor(client, name="Zero", project_id=project["id"], slug="0")
+    monitor_id = uuid.UUID(str(monitor["id"]))
+    token = str(monitor["ping_token"])
+
+    slug_zero = await ingest.post(f"/ping/{key}/0", content=b"slug-success")
+    assert slug_zero.status_code == 200
+    assert slug_zero.text == "ok\n"
+    token_zero = await ingest.post(f"/ping/{token}/0", content=b"exit-zero")
+    assert token_zero.status_code == 200
+    slug_fail = await ingest.post(f"/ping/{key}/0/1", content=b"exit-one")
+    assert slug_fail.status_code == 200
+    rows = await _coded(monitor_id)
+    assert [(row["kind"], row["exit_code"], row["body"]) for row in rows] == [
+        ("success", None, "slug-success"),
+        ("success", 0, "exit-zero"),
+        ("fail", 1, "exit-one"),
+    ]
+    assert (await _stored(monitor_id))["status"] == "down"
+
+
+async def test_unknown_token_url_is_unchanged(ingest: AsyncClient) -> None:
+    token = "not-a-real-ping-token-0123456789"
+    plain = await ingest.post(f"/ping/{token}")
+    start = await ingest.get(f"/ping/{token}/start")
+    code = await ingest.post(f"/ping/{token}/0")
+    assert plain.status_code == 404
+    assert plain.text == "Ping token not found\n"
+    assert start.status_code == 404
+    assert start.text == "Ping token not found\n"
+    assert code.status_code == 404
+    assert code.text == "Ping token not found\n"
+    assert token not in plain.text
+    assert token not in code.text
+    slug = await ingest.post(f"/ping/{token}/database-backup")
+    hyphen = await ingest.post(f"/ping/{token}/-1")
+    assert slug.status_code == 404
+    assert slug.text == "Ping key not found\n"
+    assert hyphen.status_code == 404
+    assert hyphen.text == "Ping key not found\n"
+    assert token not in slug.text
+    assert await _rows(Ping) == 0
+    assert await _rows(Monitor) == 0

@@ -5,6 +5,7 @@ from alertify.projects.service import (
     create_project,
     delete_project,
     list_projects,
+    ping_keys_for_projects,
     rename_project,
 )
 
@@ -14,5 +15,6 @@ __all__ = [
     "create_project",
     "delete_project",
     "list_projects",
+    "ping_keys_for_projects",
     "rename_project",
 ]

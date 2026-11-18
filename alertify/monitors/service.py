@@ -21,12 +21,19 @@ from alertify.monitors.schedule import (
     CronSchedule,
     IntervalSchedule,
     interval_deadline,
+    interval_of_seconds,
     next_deadline,
     parse_schedule,
     validate_grace,
 )
+from alertify.monitors.slug import is_legal_slug
 from alertify.monitors.status import begin, mark_paused, mark_resumed
-from alertify.plans import MonitorCapacity, ScheduleAllowance, enforce_plan
+from alertify.plans import (
+    MonitorCapacity,
+    ScheduleAllowance,
+    enforce_plan,
+    minimum_interval_seconds,
+)
 
 _NAME_MAX = 200
 _DESCRIPTION_MAX = 2000
@@ -35,6 +42,10 @@ _TAG_LIMIT = 10
 _TAG_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _PING_TOKEN_ATTEMPTS = 4  # first insert, then up to 3 new tokens
 _PING_TOKEN_CONSTRAINT = "uq_monitors_ping_token"
+_SLUG_GRACE_SECONDS = 300
+_SLUG_MESSAGE = (
+    "Slug must be 1 to 100 characters: lowercase letters, digits, underscores, and hyphens."
+)
 
 
 class _UnsetType:
@@ -56,6 +67,7 @@ async def create_monitor(
     now: datetime,
     only_post: bool = False,
     description: str | None = None,
+    slug: str | None = None,
 ) -> Monitor:
     """Insert a heartbeat monitor and its badge. An interval waits for the first ping.
 
@@ -64,12 +76,14 @@ async def create_monitor(
     Status stays new and no event is written. ``only_post`` defaults to false,
     so GET and POST both record until it is turned on. ``description`` is an
     optional runbook. Blank and whitespace-only are stored as null. The text
-    is not logged.
+    is not logged. ``slug`` is stored only when the monitor has a project.
+    Omit it, or send one without a project, and the stored value is null.
     """
     cleaned_name = _require_name(name)
     cleaned_tags = _normalize_tags(tags)
     grace = validate_grace(grace_period_seconds)
-    parsed = parse_schedule(schedule)
+    parsed = _coerce_schedule(schedule)
+    stored_slug = _slug_for_project(project_id, slug)
     if project_id is not None:
         await _require_project(session, workspace_id, project_id)
 
@@ -86,6 +100,7 @@ async def create_monitor(
         channels_customized=False,
         only_post=_require_only_post(only_post),
         description=_normalize_description(description),
+        slug=stored_slug,
         ping_token=secrets.token_urlsafe(32),
     )
     begin(monitor)
@@ -101,6 +116,38 @@ async def create_monitor(
     await ensure_tag_badges(session, monitor.workspace_id, tags)
     await session.refresh(monitor)
     return monitor
+
+
+async def create_slug_monitor(
+    session: AsyncSession,
+    project: Project,
+    slug: str,
+    now: datetime,
+) -> Monitor:
+    """Insert the monitor a slug ping creates when ``create=1`` finds none.
+
+    The name and slug are the slug. The schedule is an interval of the plan
+    minimum. Grace is 300 seconds. Tags are empty, ``only_post`` is false, the
+    description is null, and the channel set stays the default set. The monitor
+    gets its own ping token and badge. Capacity is checked by ``create_monitor``.
+    """
+    cleaned = _require_slug(slug)
+    if cleaned is None:
+        raise InvalidMonitor(_SLUG_MESSAGE)
+    seconds = await minimum_interval_seconds(session, project.workspace_id)
+    return await create_monitor(
+        session,
+        project.workspace_id,
+        name=cleaned,
+        grace_period_seconds=_SLUG_GRACE_SECONDS,
+        project_id=project.id,
+        tags=[],
+        schedule=interval_of_seconds(seconds),
+        now=now,
+        only_post=False,
+        description=None,
+        slug=cleaned,
+    )
 
 
 async def get_monitor(
@@ -154,17 +201,19 @@ async def update_monitor(
     schedule: object | None = _UNSET,
     only_post: bool | _UnsetType = _UNSET,
     description: str | None | _UnsetType = _UNSET,
+    slug: str | None | _UnsetType = _UNSET,
 ) -> Monitor:
     """Apply the fields that were sent. Omitted fields stay as they are.
 
-    ``project_id=None`` clears the project. Status is left unchanged. A paused
-    monitor keeps ``next_expected_at`` null when its schedule or grace changes.
-    A schedule is checked against the plan only when the stored schedule changes.
-    Saving tags creates a badge for each tag that does not have one yet.
-    Status is not changed and no event is written here. An omitted
-    ``only_post`` leaves the stored flag as it is. An omitted ``description``
-    leaves the stored runbook. ``None`` or a blank string clears it. The text
-    is not logged.
+    ``project_id=None`` clears the project and the slug. Status is left
+    unchanged. A paused monitor keeps ``next_expected_at`` null when its
+    schedule or grace changes. A schedule is checked against the plan only
+    when the stored schedule changes. Saving tags creates a badge for each
+    tag that does not have one yet. Status is not changed and no event is
+    written here. An omitted ``only_post`` leaves the stored flag as it is.
+    An omitted ``description`` leaves the stored runbook. ``None`` or a blank
+    string clears it. The text is not logged. An omitted ``slug`` leaves the
+    stored slug. ``None`` clears it. A slug cannot be kept without a project.
     """
     monitor = await get_monitor(session, workspace_id, monitor_id)
     new_only_post = _UNSET if isinstance(only_post, _UnsetType) else _require_only_post(only_post)
@@ -178,7 +227,8 @@ async def update_monitor(
         else validate_grace(grace_period_seconds)
     )
     new_tags = _UNSET if isinstance(tags, _UnsetType) else _normalize_tags(tags)
-    new_schedule = _UNSET if schedule is _UNSET else parse_schedule(schedule)
+    new_schedule = _UNSET if schedule is _UNSET else _coerce_schedule(schedule)
+    new_slug = _UNSET if isinstance(slug, _UnsetType) else _require_slug(slug)
     if not isinstance(project_id, _UnsetType) and project_id is not None:
         await _require_project(session, workspace_id, project_id)
     if isinstance(new_schedule, (IntervalSchedule, CronSchedule)) and not _same_schedule(
@@ -192,6 +242,10 @@ async def update_monitor(
         monitor.tags = new_tags
     if not isinstance(project_id, _UnsetType):
         monitor.project_id = project_id
+    if monitor.project_id is None:
+        monitor.slug = None
+    elif not isinstance(new_slug, _UnsetType):
+        monitor.slug = new_slug
     if isinstance(new_schedule, (IntervalSchedule, CronSchedule)):
         _apply_schedule(monitor, new_schedule)
     if isinstance(new_grace, int):
@@ -266,6 +320,28 @@ def _normalize_description(value: object) -> str | None:
     if len(trimmed) > _DESCRIPTION_MAX:
         raise InvalidMonitor("Description must be at most 2000 characters.")
     return trimmed
+
+
+def _coerce_schedule(schedule: object) -> IntervalSchedule | CronSchedule:
+    if isinstance(schedule, IntervalSchedule):
+        return schedule
+    return parse_schedule(schedule)
+
+
+def _slug_for_project(project_id: uuid.UUID | None, slug: str | None) -> str | None:
+    """Store a slug only on a monitor that has a project. An illegal slug raises."""
+    cleaned = _require_slug(slug)
+    if project_id is None:
+        return None
+    return cleaned
+
+
+def _require_slug(value: object) -> str | None:
+    if value is None:
+        return None
+    if not is_legal_slug(value):
+        raise InvalidMonitor(_SLUG_MESSAGE)
+    return value
 
 
 def _require_only_post(value: object) -> bool:

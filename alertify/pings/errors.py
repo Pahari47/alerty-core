@@ -26,6 +26,27 @@ class OnlyPost(Exception):
         super().__init__("Only POST")
 
 
+class PingKeyNotFound(Exception):
+    """No project has this ping key. The message never includes the key."""
+
+    def __init__(self) -> None:
+        super().__init__("Ping key not found")
+
+
+class SlugNotFound(Exception):
+    """This ping key has no monitor with this slug. The message names neither."""
+
+    def __init__(self) -> None:
+        super().__init__("Slug not found")
+
+
+class AmbiguousSlug(Exception):
+    """Two or more monitors in the project share this slug. Nothing is recorded."""
+
+    def __init__(self) -> None:
+        super().__init__("Ambiguous slug")
+
+
 class InvalidExitCode(Exception):
     """The exit-code path segment is not an integer from 0 through 255.
 

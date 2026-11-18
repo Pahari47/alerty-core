@@ -7,26 +7,37 @@ The token is in the path, so the access log would store it. The app itself
 must not log the token or a ping body.
 """
 
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 
 from fastapi import FastAPI, Request
+from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi.responses import PlainTextResponse
 from starlette.convertors import Convertor, register_url_convertor
 
 from alertify.config import settings
 from alertify.db.models.enums import PingKind
 from alertify.db.session import session_factory
+from alertify.monitors.slug import is_legal_slug
 from alertify.pings import (
+    AmbiguousSlug,
     InvalidExitCode,
     InvalidRid,
     OnlyPost,
+    PingKeyNotFound,
     PingNotFound,
     PingRateLimiter,
+    SlugNotFound,
     parse_exit_code,
     parse_rid,
+    record_exit_or_slug,
     record_ping,
+    record_slug_ping,
 )
 from alertify.pings.body import decode_body
+from alertify.plans import PlanLimit
+
+_PingWrite = Callable[[AsyncSession], Awaitable[bool]]
 
 
 class _ExitSegment(Convertor[str]):
@@ -67,6 +78,11 @@ async def ping_log(token: str, request: Request) -> PlainTextResponse:
     return await _record(token, PingKind.LOG, request)
 
 
+@app.post("/ping/{key}/{slug}/log")
+async def slug_log(key: str, slug: str, request: Request) -> PlainTextResponse:
+    return await _slug_entry(key, slug, PingKind.LOG, request)
+
+
 # This FastAPI build does not add HEAD to an APIRoute. Starlette's own Route
 # would. HEAD is registered here so it hits the same handler and sees method
 # HEAD. record_ping then treats it like GET.
@@ -77,11 +93,25 @@ async def ping_start(token: str, request: Request) -> PlainTextResponse:
     return await _record(token, PingKind.START, request)
 
 
+@app.head("/ping/{key}/{slug}/start")
+@app.get("/ping/{key}/{slug}/start")
+@app.post("/ping/{key}/{slug}/start")
+async def slug_start(key: str, slug: str, request: Request) -> PlainTextResponse:
+    return await _slug_entry(key, slug, PingKind.START, request)
+
+
 @app.head("/ping/{token}/fail")
 @app.get("/ping/{token}/fail")
 @app.post("/ping/{token}/fail")
 async def ping_fail(token: str, request: Request) -> PlainTextResponse:
     return await _record(token, PingKind.FAIL, request)
+
+
+@app.head("/ping/{key}/{slug}/fail")
+@app.get("/ping/{key}/{slug}/fail")
+@app.post("/ping/{key}/{slug}/fail")
+async def slug_fail(key: str, slug: str, request: Request) -> PlainTextResponse:
+    return await _slug_entry(key, slug, PingKind.FAIL, request)
 
 
 @app.head("/ping/{token}/")
@@ -94,24 +124,56 @@ async def ping_empty(token: str, request: Request) -> PlainTextResponse:
     return PlainTextResponse("Invalid exit code\n", status_code=400)
 
 
+@app.head("/ping/{key}/{slug}/")
+@app.get("/ping/{key}/{slug}/")
+@app.post("/ping/{key}/{slug}/")
+async def slug_empty(key: str, slug: str, request: Request) -> PlainTextResponse:
+    """An empty exit-code segment on a slug URL is rejected before lookup."""
+    if not app.state.limiter.allow(key):
+        return PlainTextResponse("Too many pings\n", status_code=429)
+    return PlainTextResponse("Invalid exit code\n", status_code=400)
+
+
+@app.head("/ping/{key}/{slug}/{code:exit}")
+@app.get("/ping/{key}/{slug}/{code:exit}")
+@app.post("/ping/{key}/{slug}/{code:exit}")
+async def slug_exit(key: str, slug: str, code: str, request: Request) -> PlainTextResponse:
+    """Record an exit-code ping for a slug. Rate limit, then the slug, then the code."""
+    if not app.state.limiter.allow(key):
+        return PlainTextResponse("Too many pings\n", status_code=429)
+    if not is_legal_slug(slug):
+        return PlainTextResponse("Invalid exit code\n", status_code=400)
+    try:
+        exit_code = parse_exit_code(code)
+    except InvalidExitCode:
+        return PlainTextResponse("Invalid exit code\n", status_code=400)
+    kind = PingKind.SUCCESS if exit_code == 0 else PingKind.FAIL
+    return await _slug_allowed(key, slug, kind, request, exit_code=exit_code)
+
+
 @app.head("/ping/{token}/{code:exit}")
 @app.get("/ping/{token}/{code:exit}")
 @app.post("/ping/{token}/{code:exit}")
 async def ping_exit(token: str, code: str, request: Request) -> PlainTextResponse:
-    """Record one exit-code ping. 0 is success. 1 through 255 is fail.
+    """Record one exit-code ping, or a slug success when the segment is a slug.
 
-    The rate limit is checked first, then the code, then ``rid``, then the
-    token. A bad code does not read the monitor. ``start``, ``fail``, and
-    ``log`` are not this route.
+    The rate limit is checked first. A segment that is not an exit code and
+    not a legal slug is 400 and does not read a row. A valid exit code checks
+    ``rid``, then the monitor token. A token hit stores the exit code. A miss
+    that is a ping key is a slug success ping, even when the segment is a
+    number. ``start``, ``fail``, and ``log`` are not this route.
     """
     if not app.state.limiter.allow(token):
         return PlainTextResponse("Too many pings\n", status_code=429)
     try:
         exit_code = parse_exit_code(code)
     except InvalidExitCode:
-        return PlainTextResponse("Invalid exit code\n", status_code=400)
-    kind = PingKind.SUCCESS if exit_code == 0 else PingKind.FAIL
-    return await _accept(token, kind, request, exit_code=exit_code)
+        # A legal slug is a project success URL. Anything else is still a bad
+        # exit code and does not read a row, even when rid is also bad.
+        if not is_legal_slug(code):
+            return PlainTextResponse("Invalid exit code\n", status_code=400)
+        return await _slug_allowed(token, code, PingKind.SUCCESS, request)
+    return await _exit_or_slug(token, code, exit_code, request)
 
 
 @app.head("/ping/{token}")
@@ -119,6 +181,82 @@ async def ping_exit(token: str, code: str, request: Request) -> PlainTextRespons
 @app.post("/ping/{token}")
 async def ping_success(token: str, request: Request) -> PlainTextResponse:
     return await _record(token, PingKind.SUCCESS, request)
+
+
+async def _slug_entry(
+    key: str,
+    slug: str,
+    kind: PingKind,
+    request: Request,
+) -> PlainTextResponse:
+    """Rate-limit, reject an illegal slug, then record. The key is the limit bucket."""
+    if not app.state.limiter.allow(key):
+        return PlainTextResponse("Too many pings\n", status_code=429)
+    if not is_legal_slug(slug):
+        return PlainTextResponse("Invalid exit code\n", status_code=400)
+    return await _slug_allowed(key, slug, kind, request)
+
+
+async def _slug_allowed(
+    key: str,
+    slug: str,
+    kind: PingKind,
+    request: Request,
+    *,
+    exit_code: int | None = None,
+) -> PlainTextResponse:
+    """``rid`` is checked before the ping key is read. ``create=1`` is one value."""
+    try:
+        rid = parse_rid(request.query_params.getlist("rid"))
+    except InvalidRid:
+        return PlainTextResponse("Invalid rid\n", status_code=400)
+    body = await _read_body(request)
+    return await _in_session(
+        lambda session: record_slug_ping(
+            session,
+            key,
+            slug,
+            kind,
+            datetime.now(timezone.utc),
+            body=body,
+            rid=rid,
+            exit_code=exit_code,
+            method=request.method,
+            create=_wants_create(request),
+        )
+    )
+
+
+async def _exit_or_slug(
+    secret: str,
+    segment: str,
+    exit_code: int,
+    request: Request,
+) -> PlainTextResponse:
+    """A monitor token is an exit-code ping. A ping key is a slug success ping."""
+    try:
+        rid = parse_rid(request.query_params.getlist("rid"))
+    except InvalidRid:
+        return PlainTextResponse("Invalid rid\n", status_code=400)
+    body = await _read_body(request)
+    return await _in_session(
+        lambda session: record_exit_or_slug(
+            session,
+            secret,
+            segment,
+            datetime.now(timezone.utc),
+            body=body,
+            rid=rid,
+            exit_code=exit_code,
+            method=request.method,
+            create=_wants_create(request),
+        )
+    )
+
+
+def _wants_create(request: Request) -> bool:
+    """True only when the query has a single ``create=1``. Any other value does not create."""
+    return request.query_params.getlist("create") == ["1"]
 
 
 async def _record(token: str, kind: PingKind, request: Request) -> PlainTextResponse:
@@ -139,30 +277,53 @@ async def _accept(
     except InvalidRid:
         return PlainTextResponse("Invalid rid\n", status_code=400)
     body = await _read_body(request)
+
+    async def _record_token(session: AsyncSession) -> bool:
+        # HEAD stays HEAD. record_ping rejects it when only_post is set.
+        await record_ping(
+            session,
+            token,
+            kind,
+            datetime.now(timezone.utc),
+            body=body,
+            rid=rid,
+            exit_code=exit_code,
+            method=request.method,
+        )
+        return False
+
+    return await _in_session(_record_token)
+
+
+async def _in_session(work: _PingWrite) -> PlainTextResponse:
+    """Commit one ping write. Map domain errors to plain text."""
     async with session_factory() as session:
         try:
-            # HEAD stays HEAD. record_ping rejects it with GET when only_post is set.
-            await record_ping(
-                session,
-                token,
-                kind,
-                datetime.now(timezone.utc),
-                body=body,
-                rid=rid,
-                exit_code=exit_code,
-                method=request.method,
-            )
+            created = await work(session)
             await session.commit()
-        except PingNotFound:
+        except Exception as exc:
             await session.rollback()
-            return PlainTextResponse("Ping token not found\n", status_code=404)
-        except OnlyPost:
-            await session.rollback()
-            return PlainTextResponse("Only POST\n")
-        except Exception:
-            await session.rollback()
-            raise
-    return PlainTextResponse("ok\n")
+            response = _plain_error(exc)
+            if response is None:
+                raise
+            return response
+    return PlainTextResponse("ok\n", status_code=201 if created else 200)
+
+
+def _plain_error(exc: Exception) -> PlainTextResponse | None:
+    if isinstance(exc, PingNotFound):
+        return PlainTextResponse("Ping token not found\n", status_code=404)
+    if isinstance(exc, PingKeyNotFound):
+        return PlainTextResponse("Ping key not found\n", status_code=404)
+    if isinstance(exc, SlugNotFound):
+        return PlainTextResponse("Slug not found\n", status_code=404)
+    if isinstance(exc, AmbiguousSlug):
+        return PlainTextResponse("Ambiguous slug\n", status_code=409)
+    if isinstance(exc, OnlyPost):
+        return PlainTextResponse("Only POST\n")
+    if isinstance(exc, PlanLimit):
+        return PlainTextResponse(f"{exc}\n", status_code=400)
+    return None
 
 
 async def _read_body(request: Request) -> str | None:
