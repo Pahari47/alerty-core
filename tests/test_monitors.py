@@ -1,14 +1,16 @@
-"""Monitor CRUD, pause, and resume."""
+"""Monitor CRUD, clone, pause, and resume."""
 
 from __future__ import annotations
 
 import logging
 import secrets
 import uuid
+from collections.abc import AsyncIterator
 from datetime import datetime, timezone
+from urllib.parse import urlparse
 
 import pytest
-from httpx import AsyncClient
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select
 
 from alertify.auth.service import signup
@@ -17,7 +19,10 @@ from alertify.db.models.delivery import Channel, Event
 from alertify.db.models.monitoring import Incident, Monitor, Ping, Project
 from alertify.db.session import session_factory
 from alertify.monitors import create_monitor, pause_monitor, resume_monitor, update_monitor
+from alertify.pings import PingRateLimiter
+from services.ingest.main import app as ingest_app
 from tests.conftest import _open_client
+from tests.test_plan_limits import _changed_plan
 
 UTC = timezone.utc
 _PASSWORD = "correct-horse"
@@ -438,6 +443,7 @@ async def test_other_workspace_monitor_is_not_found(client: AsyncClient) -> None
             ("get", f"/v1/monitors/{monitor_id}", {}),
             ("patch", f"/v1/monitors/{monitor_id}", {"json": {"name": "Stolen"}}),
             ("delete", f"/v1/monitors/{monitor_id}", {}),
+            ("post", f"/v1/monitors/{monitor_id}/clone", {}),
             ("post", f"/v1/monitors/{monitor_id}/pause", {}),
             ("post", f"/v1/monitors/{monitor_id}/resume", {}),
             ("put", f"/v1/monitors/{monitor_id}/channels", {"json": {"channel_ids": []}}),
@@ -449,6 +455,7 @@ async def test_other_workspace_monitor_is_not_found(client: AsyncClient) -> None
         still = await other.get(f"/v1/monitors/{monitor_id}")
         assert still.status_code == 200
         assert still.json()["name"] == "Theirs"
+    assert await _count(Monitor) == 1
 
 
 async def test_patch_name_schedule_and_project(client: AsyncClient) -> None:
@@ -791,6 +798,7 @@ async def test_missing_cookie_is_unauthorized() -> None:
     async with _open_client() as anonymous:
         listed = await anonymous.get("/v1/monitors")
         created = await anonymous.post("/v1/monitors", json=_body())
+        cloned = await anonymous.post(f"/v1/monitors/{uuid.uuid4()}/clone")
         replaced = await anonymous.put(
             f"/v1/monitors/{uuid.uuid4()}/channels",
             json={"channel_ids": []},
@@ -799,6 +807,8 @@ async def test_missing_cookie_is_unauthorized() -> None:
     assert listed.json() == {"detail": "Not authenticated"}
     assert created.status_code == 401
     assert created.json() == {"detail": "Not authenticated"}
+    assert cloned.status_code == 401
+    assert cloned.json() == {"detail": "Not authenticated"}
     assert replaced.status_code == 401
     assert replaced.json() == {"detail": "Not authenticated"}
     assert await _count(Monitor) == 0
@@ -1506,3 +1516,230 @@ async def test_keyword_fields_default_and_patch_only_what_was_sent(client: Async
     assert resumed.status_code == 200
     assert resumed.json()["start_keywords"] == exact
     assert resumed.json()["failure_keywords"] == "disk full"
+
+
+@pytest.fixture
+async def ingest() -> AsyncIterator[AsyncClient]:
+    ingest_app.state.limiter = PingRateLimiter()
+    transport = ASGITransport(app=ingest_app)
+    async with AsyncClient(transport=transport, base_url="http://ingest") as ingest_client:
+        yield ingest_client
+
+
+async def test_clone_copies_a_cron_monitor_and_leaves_the_original(
+    client: AsyncClient,
+    ingest: AsyncClient,
+) -> None:
+    await _signup(client, email="clone-cron@example.com")
+    project = await client.post("/v1/projects", json={"name": "Ops"})
+    assert project.status_code == 201
+    project_id = project.json()["id"]
+    created = await client.post(
+        "/v1/monitors",
+        json=_body(
+            name="Nightly backup",
+            project_id=project_id,
+            tags=["db", "nightly"],
+            schedule=_CRON,
+            grace_period_seconds=420,
+            only_post=True,
+            description="Restart the backup worker.",
+            slug="nightly-backup",
+            keyword_filtering=True,
+            failure_keywords="disk full",
+            success_keywords="backup ok",
+            start_keywords="starting",
+            keyword_no_match="ignore",
+        ),
+    )
+    assert created.status_code == 201
+    source_id = created.json()["id"]
+    assert created.json()["slug"] == "nightly-backup"
+    assert isinstance(created.json()["slug_ping_url"], str)
+
+    channel = await client.post("/v1/channels", json=_channel_body("Slack", _SLACK))
+    assert channel.status_code == 201
+    channel_id = channel.json()["id"]
+    disabled = await client.patch(f"/v1/channels/{channel_id}", json={"enabled": False})
+    assert disabled.status_code == 200
+    assert disabled.json()["enabled"] is False
+    replaced = await client.put(
+        f"/v1/monitors/{source_id}/channels",
+        json={"channel_ids": [channel_id]},
+    )
+    assert replaced.status_code == 200
+    before = (await client.get(f"/v1/monitors/{source_id}")).json()
+    assert before["channels_customized"] is True
+    assert before["channel_ids"] == [channel_id]
+    assert before["only_post"] is True
+    assert before["description"] == "Restart the backup worker."
+    assert before["keyword_filtering"] is True
+
+    cloned = await client.post(f"/v1/monitors/{source_id}/clone")
+    assert cloned.status_code == 201
+    body = cloned.json()
+    _assert_monitor_body(body)
+    assert body["name"] == "Copy of Nightly backup"
+    assert body["schedule"] == _CRON
+    assert body["grace_period_seconds"] == 420
+    assert body["tags"] == ["db", "nightly"]
+    assert body["only_post"] is True
+    assert body["description"] == "Restart the backup worker."
+    assert body["keyword_filtering"] is True
+    assert body["failure_keywords"] == "disk full"
+    assert body["success_keywords"] == "backup ok"
+    assert body["start_keywords"] == "starting"
+    assert body["keyword_no_match"] == "ignore"
+    assert body["project_id"] == project_id
+    assert body["channel_ids"] == [channel_id]
+    assert body["channels_customized"] is True
+    assert body["status"] == "new"
+    assert body["running"] is False
+    assert body["last_ping_at"] is None
+    assert body["id"] != source_id
+    assert body["ping_token"] != before["ping_token"]
+    assert body["ping_url"] != before["ping_url"]
+    assert body["badge_token"] != before["badge_token"]
+    assert body["slug"] is None
+    assert body["slug_ping_url"] is None
+    clone_id = body["id"]
+    assert await _events(uuid.UUID(clone_id)) == []
+
+    assert (await client.get(f"/v1/monitors/{clone_id}/pings")).json() == []
+    incidents = await client.get(f"/v1/monitors/{clone_id}/incidents")
+    assert incidents.status_code == 200
+    assert incidents.json()["incidents"] == []
+    assert (await client.get(f"/v1/monitors/{source_id}")).json() == before
+    listed_channels = await client.get("/v1/channels")
+    assert listed_channels.status_code == 200
+    stored_channel = next(item for item in listed_channels.json() if item["id"] == channel_id)
+    assert stored_channel["enabled"] is False
+
+    clone_path = urlparse(str(body["ping_url"])).path
+    assert clone_path.endswith("/" + str(body["ping_token"]))
+    posted = await ingest.post(clone_path, content=b"backup ok")
+    assert posted.status_code == 200
+    assert posted.text == "ok\n"
+    clone_pings = await client.get(f"/v1/monitors/{clone_id}/pings")
+    assert clone_pings.status_code == 200
+    assert [row["kind"] for row in clone_pings.json()] == ["success"]
+    assert (await client.get(f"/v1/monitors/{source_id}/pings")).json() == []
+    assert (await client.get(f"/v1/monitors/{source_id}/incidents")).json()["incidents"] == []
+    assert (await client.get(f"/v1/monitors/{source_id}")).json() == before
+    after_ping = await client.get(f"/v1/monitors/{clone_id}")
+    assert after_ping.json()["status"] == "up"
+    assert after_ping.json()["ping_token"] == body["ping_token"]
+
+
+async def test_clone_without_a_custom_channel_set(client: AsyncClient) -> None:
+    await _signup(client, email="clone-plain@example.com")
+    created = await client.post("/v1/monitors", json=_body(name="Plain"))
+    assert created.status_code == 201
+    original = created.json()
+    assert original["channels_customized"] is False
+    assert original["channel_ids"] == []
+    assert original["description"] is None
+
+    cloned = await client.post(f"/v1/monitors/{original['id']}/clone")
+    assert cloned.status_code == 201
+    body = cloned.json()
+    _assert_monitor_body(body)
+    assert body["name"] == "Copy of Plain"
+    assert body["channels_customized"] is False
+    assert body["channel_ids"] == []
+    assert body["description"] is None
+    assert body["status"] == "new"
+    assert body["running"] is False
+    assert body["id"] != original["id"]
+    assert body["ping_token"] != original["ping_token"]
+    assert body["slug"] is None
+
+    again = await client.post(f"/v1/monitors/{original['id']}/clone")
+    assert again.status_code == 201
+    assert again.json()["name"] == "Copy of Plain"
+    assert again.json()["id"] not in {body["id"], original["id"]}
+    assert again.json()["channels_customized"] is False
+    assert again.json()["channel_ids"] == []
+    assert await _count(Monitor) == 3
+
+    fetched = await client.get(f"/v1/monitors/{original['id']}")
+    assert fetched.status_code == 200
+    assert fetched.json()["name"] == "Plain"
+    assert fetched.json()["ping_token"] == original["ping_token"]
+    assert fetched.json()["channels_customized"] is False
+    assert fetched.json()["channel_ids"] == []
+
+
+async def test_clone_copies_an_empty_channel_set(client: AsyncClient) -> None:
+    await _signup(client, email="clone-empty@example.com")
+    created = await client.post("/v1/monitors", json=_body(name="Empty set"))
+    assert created.status_code == 201
+    source_id = created.json()["id"]
+    cleared = await client.put(
+        f"/v1/monitors/{source_id}/channels",
+        json={"channel_ids": []},
+    )
+    assert cleared.status_code == 200
+    assert cleared.json()["channels_customized"] is True
+    assert cleared.json()["channel_ids"] == []
+
+    cloned = await client.post(f"/v1/monitors/{source_id}/clone")
+    assert cloned.status_code == 201
+    body = cloned.json()
+    assert body["name"] == "Copy of Empty set"
+    assert body["channels_customized"] is True
+    assert body["channel_ids"] == []
+    assert body["status"] == "new"
+    original = await client.get(f"/v1/monitors/{source_id}")
+    assert original.json()["name"] == "Empty set"
+    assert original.json()["channels_customized"] is True
+    assert original.json()["channel_ids"] == []
+    assert original.json()["ping_token"] == created.json()["ping_token"]
+
+
+async def test_clone_name_stays_within_200_characters(client: AsyncClient) -> None:
+    await _signup(client, email="clone-name@example.com")
+    original_name = "n" * 200
+    created = await client.post("/v1/monitors", json=_body(name=original_name))
+    assert created.status_code == 201
+    assert created.json()["name"] == original_name
+    cloned = await client.post(f"/v1/monitors/{created.json()['id']}/clone")
+    assert cloned.status_code == 201
+    name = cloned.json()["name"]
+    assert name == "Copy of " + ("n" * 192)
+    assert len(name) == 200
+    assert name.startswith("Copy of ")
+    fetched = await client.get(f"/v1/monitors/{created.json()['id']}")
+    assert fetched.json()["name"] == original_name
+    assert fetched.json()["ping_token"] == created.json()["ping_token"]
+
+
+async def test_clone_at_the_monitor_cap_creates_nothing(client: AsyncClient) -> None:
+    await _signup(client, email="clone-cap@example.com")
+    async with _changed_plan(max_monitors=1):
+        created = await client.post("/v1/monitors", json=_body(name="Only"))
+        assert created.status_code == 201
+        before = created.json()
+        assert await _count(Monitor) == 1
+        rejected = await client.post(f"/v1/monitors/{before['id']}/clone")
+        assert rejected.status_code == 400
+        assert rejected.json() == {"detail": "Plan monitor limit is 1."}
+        assert isinstance(rejected.json()["detail"], str)
+        assert await _count(Monitor) == 1
+        fetched = await client.get(f"/v1/monitors/{before['id']}")
+        assert fetched.status_code == 200
+        assert fetched.json() == before
+
+
+async def test_clone_unknown_monitor_is_not_found(client: AsyncClient) -> None:
+    await _signup(client, email="clone-missing@example.com")
+    created = await client.post("/v1/monitors", json=_body(name="Keep"))
+    assert created.status_code == 201
+    before = created.json()
+    missing = await client.post(f"/v1/monitors/{uuid.uuid4()}/clone")
+    assert missing.status_code == 404
+    assert missing.json() == {"detail": "Monitor not found"}
+    assert await _count(Monitor) == 1
+    fetched = await client.get(f"/v1/monitors/{before['id']}")
+    assert fetched.status_code == 200
+    assert fetched.json() == before

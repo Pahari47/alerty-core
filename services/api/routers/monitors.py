@@ -18,6 +18,7 @@ from alertify.monitors import (
     ProjectNotFound,
     ScheduleError,
     channel_ids_by_monitor,
+    clone_monitor,
     create_monitor,
     delete_monitor,
     get_monitor,
@@ -219,6 +220,33 @@ async def delete_monitor_route(
         _raise_domain(exc)
     await session.commit()
     return Response(status_code=204)
+
+
+@router.post("/{monitor_id}/clone", status_code=201, response_model=MonitorResponse)
+async def clone_monitor_route(
+    monitor_id: UUID,
+    context: AuthContext = Depends(require_write),
+    session: AsyncSession = Depends(get_session),
+) -> MonitorResponse:
+    now = datetime.now(timezone.utc)
+    try:
+        monitor = await clone_monitor(
+            session,
+            context.workspace.id,
+            monitor_id,
+            now=now,
+        )
+    except _DOMAIN_ERRORS as exc:
+        _raise_domain(exc)
+    response = await _monitor_response(
+        session,
+        context.workspace.id,
+        monitor,
+        now,
+        reveal_secrets=True,
+    )
+    await session.commit()
+    return response
 
 
 @router.post("/{monitor_id}/pause", response_model=MonitorResponse)

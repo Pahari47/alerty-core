@@ -326,6 +326,7 @@ async def test_read_only_key_cannot_create_or_change(
 
     calls: list[tuple[str, str, dict[str, object] | None]] = [
         ("POST", "/v1/monitors", _monitor(name="Nope")),
+        ("POST", f"/v1/monitors/{monitor_id}/clone", None),
         ("PATCH", f"/v1/monitors/{monitor_id}", {"name": "Renamed"}),
         ("POST", f"/v1/monitors/{monitor_id}/pause", None),
         ("POST", f"/v1/monitors/{monitor_id}/resume", None),

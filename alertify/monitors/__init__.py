@@ -6,6 +6,7 @@ from alertify.monitors.channels import (
     list_monitor_channel_ids,
     replace_monitor_channels,
 )
+from alertify.monitors.clone import clone_monitor
 from alertify.monitors.errors import (
     InvalidMonitor,
     MonitorConflict,
@@ -44,6 +45,7 @@ __all__ = [
     "change_monitor_status",
     "channel_ids_by_monitor",
     "channels_for_alert",
+    "clone_monitor",
     "create_monitor",
     "delete_monitor",
     "get_monitor",
