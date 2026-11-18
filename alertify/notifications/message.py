@@ -17,6 +17,16 @@ class ChannelMessage(Protocol):
     @property
     def text(self) -> str: ...
 
+    @property
+    def kind(self) -> str:
+        """``down``, ``recovered``, or ``test``."""
+        ...
+
+    @property
+    def dedup_key(self) -> str | None:
+        """Monitor id for an alert. ``None`` on a test send."""
+        ...
+
     def webhook_body(self) -> dict[str, str]: ...
 
 
@@ -56,8 +66,22 @@ class AlertMessage:
         return self.sentence
 
     @property
+    def kind(self) -> str:
+        """``down`` or ``recovered``, from the event type."""
+        if self.event_type == EventType.MONITOR_DOWN.value:
+            return "down"
+        if self.event_type == EventType.MONITOR_RECOVERED.value:
+            return "recovered"
+        raise DeliveryError("Unsupported event type", retryable=False)
+
+    @property
+    def dedup_key(self) -> str:
+        """The monitor id, so a repeat trigger collapses on the same incident."""
+        return str(self.monitor_id)
+
+    @property
     def text(self) -> str:
-        """Sentence plus the UTC time, for email, Slack, Telegram, Discord, and ntfy.
+        """Sentence plus the UTC time, for email, Slack, Telegram, Discord, ntfy, and PagerDuty.
 
         A runbook line follows when a description was stored. A stored body
         follows after a blank line. Neither value is logged.

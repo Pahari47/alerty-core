@@ -113,9 +113,13 @@ def test_message_text_includes_the_utc_time() -> None:
     down = _message("monitor.down")
     assert down.sentence == "Nightly backup is down."
     assert down.subject == "Nightly backup is down."
+    assert down.kind == "down"
+    assert down.dedup_key == str(_MONITOR_ID)
     assert down.text == _DOWN_TEXT
     recovered = _message("monitor.recovered")
     assert recovered.sentence == "Nightly backup has recovered."
+    assert recovered.kind == "recovered"
+    assert recovered.dedup_key == str(_MONITOR_ID)
     assert recovered.text == _RECOVERED_TEXT
     with pytest.raises(DeliveryError) as caught:
         _ = _message("monitor.paused").text
@@ -318,6 +322,10 @@ async def test_webhook_posts_json_and_bearer_only_with_a_secret() -> None:
         ("ntfy", {"server_url": "https://ntfy.sh/backups", "topic": "backups"}),
         ("ntfy", {"server_url": "https://ntfy.sh", "topic": "bad topic"}),
         ("ntfy", {"server_url": "https://ntfy.sh", "topic": "backups", "token": "bad token"}),
+        ("pagerduty", {}),
+        ("pagerduty", {"integration_key": ""}),
+        ("pagerduty", {"integration_key": "bad key"}),
+        ("pagerduty", {"integration_key": "x" * 65}),
         ("telegram", {"bot_token": _TELEGRAM_TOKEN}),
         ("telegram", {"bot_token": "", "chat_id": "42"}),
         ("telegram", {"bot_token": _TELEGRAM_TOKEN, "chat_id": 42}),

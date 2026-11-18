@@ -2,7 +2,15 @@
 
 from alertify.db.models.delivery import Channel
 from alertify.db.models.enums import ChannelType
-from alertify.notifications.channels import discord, email, ntfy, slack, telegram, webhook
+from alertify.notifications.channels import (
+    discord,
+    email,
+    ntfy,
+    pagerduty,
+    slack,
+    telegram,
+    webhook,
+)
 from alertify.notifications.errors import DeliveryError
 from alertify.notifications.message import AlertMessage
 from alertify.notifications.transport import Transport, default_transport
@@ -14,6 +22,7 @@ _SENDERS = {
     ChannelType.WEBHOOK.value: webhook.send,
     ChannelType.DISCORD.value: discord.send,
     ChannelType.NTFY.value: ntfy.send,
+    ChannelType.PAGERDUTY.value: pagerduty.send,
 }
 
 

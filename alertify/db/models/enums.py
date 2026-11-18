@@ -69,6 +69,7 @@ class ChannelType(StrEnum):
     WEBHOOK = "webhook"
     DISCORD = "discord"
     NTFY = "ntfy"
+    PAGERDUTY = "pagerduty"
 
 
 class AlertMode(StrEnum):
