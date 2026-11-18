@@ -22,8 +22,10 @@
 | new, up, or down + resume | MonitorConflict "Monitor is not paused" |
 
 ``monitor.down`` and ``monitor.recovered`` copy the monitor's latest non-null
-ping body into the payload under ``body`` when one exists. A missed deadline
-still inserts no ping and uses that same copy. Other events omit ``body``.
+ping body into the payload under ``body`` when one exists, and copy
+``description`` when that text is non-empty. A missed deadline still inserts
+no ping and uses that same copy. Other events omit both. The description is
+not logged.
 
 Each function flushes and does not commit. ``now`` must be timezone-aware.
 """
@@ -146,7 +148,8 @@ async def mark_failed(session: AsyncSession, monitor: Monitor, now: datetime) ->
 async def mark_missed(session: AsyncSession, monitor: Monitor, now: datetime) -> None:
     """Mark a missed deadline down. This does not insert a ping.
 
-    The down event still copies the latest stored ping body when one exists.
+    The down event still copies the latest stored ping body when one exists,
+    and the runbook when the monitor has one.
     """
     await _mark_down(session, monitor, now)
 
@@ -233,13 +236,28 @@ async def _payload_with_body(
     monitor: Monitor,
     payload: dict[str, Any],
 ) -> dict[str, Any]:
-    """Add ``body`` when this monitor has a stored ping body. Otherwise omit it."""
+    """Add ``body`` and ``description`` when each is non-empty. Otherwise omit it.
+
+    The text is not logged.
+    """
     body = await _latest_ping_body(session, monitor)
-    if body is None:
+    description = _stored_description(monitor)
+    if body is None and description is None:
         return payload
     copied = dict(payload)
-    copied["body"] = body
+    if body is not None:
+        copied["body"] = body
+    if description is not None:
+        copied["description"] = description
     return copied
+
+
+def _stored_description(monitor: Monitor) -> str | None:
+    """The runbook stored on the monitor. Empty is omitted. The text is not logged."""
+    description = monitor.description
+    if not isinstance(description, str) or description == "":
+        return None
+    return description
 
 
 async def _latest_ping_body(session: AsyncSession, monitor: Monitor) -> str | None:

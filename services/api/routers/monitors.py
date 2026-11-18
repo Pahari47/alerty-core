@@ -74,6 +74,7 @@ async def create_monitor_route(
             schedule=body.schedule,
             now=now,
             only_post=body.only_post,
+            description=body.description,
         )
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
@@ -283,6 +284,8 @@ def _updates(body: MonitorUpdateRequest) -> dict[str, object]:
         updates["schedule"] = body.schedule
     if "only_post" in fields:
         updates["only_post"] = body.only_post
+    if "description" in fields:
+        updates["description"] = body.description
     return updates
 
 

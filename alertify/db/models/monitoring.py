@@ -100,6 +100,13 @@ class Monitor(Base):
             "ping_token = btrim(ping_token) AND char_length(ping_token) >= 32",
             name="ping_token_secret",
         ),
+        CheckConstraint(
+            "description IS NULL OR ("
+            "description = btrim(description) "
+            "AND char_length(description) > 0 "
+            "AND char_length(description) <= 2000)",
+            name="description_text",
+        ),
         Index(
             "ix_monitors_due",
             "next_expected_at",
@@ -157,6 +164,11 @@ class Monitor(Base):
         default=False,
         server_default=text("false"),
         comment="When true, only POST records a ping. GET and HEAD do not.",
+    )
+    description: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        comment="Optional runbook. Null when there is none.",
     )
     ping_token: Mapped[str] = mapped_column(
         String(128),

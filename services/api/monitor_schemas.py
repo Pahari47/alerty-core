@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from alertify.badges import MonitorBadgeLink
 from alertify.config import settings
@@ -14,6 +14,19 @@ from services.api.badge_drawing import badge_url_for
 
 _SECONDS_PER_HOUR = 3600
 _SECONDS_PER_MINUTE = 60
+_DESCRIPTION_MAX = 2000
+
+
+def _clean_description(value: str | None) -> str | None:
+    """Strip a runbook. Blank is null. Longer than 2000 characters is invalid."""
+    if value is None:
+        return None
+    trimmed = value.strip()
+    if not trimmed:
+        return None
+    if len(trimmed) > _DESCRIPTION_MAX:
+        raise ValueError("Description must be at most 2000 characters.")
+    return trimmed
 
 
 class MonitorCreateRequest(BaseModel):
@@ -23,6 +36,12 @@ class MonitorCreateRequest(BaseModel):
     tags: list[str] = Field(default_factory=list)
     schedule: dict[str, Any]
     only_post: bool = False
+    description: str | None = None
+
+    @field_validator("description")
+    @classmethod
+    def _description(cls, value: str | None) -> str | None:
+        return _clean_description(value)
 
 
 class MonitorUpdateRequest(BaseModel):
@@ -32,6 +51,12 @@ class MonitorUpdateRequest(BaseModel):
     tags: list[str] | None = None
     schedule: dict[str, Any] | None = None
     only_post: bool = False
+    description: str | None = None
+
+    @field_validator("description")
+    @classmethod
+    def _description(cls, value: str | None) -> str | None:
+        return _clean_description(value)
 
 
 class MonitorChannelsRequest(BaseModel):
@@ -79,6 +104,7 @@ class MonitorResponse(BaseModel):
     channels_customized: bool
     channel_ids: list[uuid.UUID]
     only_post: bool
+    description: str | None
     badge_token: str
     badge_url: str
     tag_badges: list[TagBadgeResponse]
@@ -113,6 +139,7 @@ def to_monitor_response(
         channels_customized=monitor.channels_customized,
         channel_ids=stored,
         only_post=monitor.only_post,
+        description=monitor.description,
         badge_token=link.token,
         badge_url=badge_url_for(link.token),
         tag_badges=[

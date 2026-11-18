@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from datetime import datetime, timezone
 
@@ -44,6 +45,7 @@ _RESPONSE_KEYS = {
     "channels_customized",
     "channel_ids",
     "only_post",
+    "description",
     "badge_token",
     "badge_url",
     "tag_badges",
@@ -101,6 +103,7 @@ async def _load(monitor_id: uuid.UUID) -> dict[str, object] | None:
             "last_ping_at": monitor.last_ping_at,
             "ping_token": monitor.ping_token,
             "only_post": monitor.only_post,
+            "description": monitor.description,
         }
 
 
@@ -166,6 +169,7 @@ def _assert_monitor_body(body: dict[str, object]) -> None:
     assert set(body) == _RESPONSE_KEYS
     assert isinstance(body["running"], bool)
     assert isinstance(body["only_post"], bool)
+    assert body["description"] is None or isinstance(body["description"], str)
     assert isinstance(body["ping_token"], str)
     assert len(body["ping_token"]) >= 32
     assert body["ping_url"] == _ping_url(str(body["ping_token"]))
@@ -1108,3 +1112,143 @@ async def test_only_post_defaults_false_and_patch_toggles_it(client: AsyncClient
     assert by_id[monitor_id] is False
     assert by_id[strict_id] is True
     assert by_id[explicit_false.json()["id"]] is False
+
+
+_RUNBOOK = "Nightly backup of the client database"
+
+
+async def test_description_is_optional_and_patch_sets_or_clears_it(
+    client: AsyncClient,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    await _signup(client)
+    with caplog.at_level(logging.DEBUG):
+        created = await client.post(
+            "/v1/monitors",
+            json=_body(description=f"  {_RUNBOOK}  "),
+        )
+        omitted = await client.post("/v1/monitors", json=_body(name="Plain"))
+        blank = await client.post("/v1/monitors", json=_body(name="Blank", description=" \n\t "))
+        explicit_null = await client.post(
+            "/v1/monitors",
+            json=_body(name="Null", description=None),
+        )
+        long_blank = await client.post(
+            "/v1/monitors",
+            json=_body(name="Spaces", description=" " * 2001),
+        )
+    assert created.status_code == 201
+    body = created.json()
+    _assert_monitor_body(body)
+    assert body["description"] == _RUNBOOK
+    monitor_id = body["id"]
+    stored = await _load(uuid.UUID(monitor_id))
+    assert stored is not None
+    assert stored["description"] == _RUNBOOK
+    assert _RUNBOOK not in caplog.text
+
+    assert omitted.status_code == 201
+    assert omitted.json()["description"] is None
+    assert blank.status_code == 201
+    assert blank.json()["description"] is None
+    assert explicit_null.status_code == 201
+    assert explicit_null.json()["description"] is None
+    assert long_blank.status_code == 201
+    assert long_blank.json()["description"] is None
+    for response in (omitted, blank, explicit_null, long_blank):
+        row = await _load(uuid.UUID(response.json()["id"]))
+        assert row is not None
+        assert row["description"] is None
+
+    listed = await client.get("/v1/monitors")
+    assert listed.status_code == 200
+    by_id = {item["id"]: item["description"] for item in listed.json()}
+    assert by_id[monitor_id] == _RUNBOOK
+    assert by_id[omitted.json()["id"]] is None
+    fetched = await client.get(f"/v1/monitors/{monitor_id}")
+    assert fetched.status_code == 200
+    _assert_monitor_body(fetched.json())
+    assert fetched.json()["description"] == _RUNBOOK
+
+    renamed = await client.patch(f"/v1/monitors/{monitor_id}", json={"name": "Renamed"})
+    assert renamed.status_code == 200
+    assert renamed.json()["name"] == "Renamed"
+    assert renamed.json()["description"] == _RUNBOOK
+    kept = await _load(uuid.UUID(monitor_id))
+    assert kept is not None
+    assert kept["description"] == _RUNBOOK
+
+    padded = "x" * 2000
+    exact = await client.patch(
+        f"/v1/monitors/{monitor_id}",
+        json={"description": f"  {padded}  "},
+    )
+    assert exact.status_code == 200
+    assert exact.json()["description"] == padded
+
+    before = await _count(Monitor)
+    too_long = "y" * 2001
+    rejected_create = await client.post("/v1/monitors", json=_body(name="Long", description=too_long))
+    rejected_patch = await client.patch(
+        f"/v1/monitors/{monitor_id}",
+        json={"description": too_long},
+    )
+    rejected_type = await client.patch(f"/v1/monitors/{monitor_id}", json={"description": 12})
+    assert rejected_create.status_code == 422
+    assert rejected_patch.status_code == 422
+    assert rejected_type.status_code == 422
+    assert await _count(Monitor) == before
+    assert too_long not in caplog.text
+    unchanged = await _load(uuid.UUID(monitor_id))
+    assert unchanged is not None
+    assert unchanged["description"] == padded
+
+    cleared_blank = await client.patch(
+        f"/v1/monitors/{monitor_id}",
+        json={"description": "   "},
+    )
+    assert cleared_blank.status_code == 200
+    assert cleared_blank.json()["description"] is None
+    assert cleared_blank.json()["name"] == "Renamed"
+    blank_row = await _load(uuid.UUID(monitor_id))
+    assert blank_row is not None
+    assert blank_row["description"] is None
+
+    restored = await client.patch(
+        f"/v1/monitors/{monitor_id}",
+        json={"description": _RUNBOOK},
+    )
+    assert restored.status_code == 200
+    cleared_null = await client.patch(
+        f"/v1/monitors/{monitor_id}",
+        json={"description": None},
+    )
+    assert cleared_null.status_code == 200
+    assert cleared_null.json()["description"] is None
+    null_row = await _load(uuid.UUID(monitor_id))
+    assert null_row is not None
+    assert null_row["description"] is None
+
+    await client.patch(f"/v1/monitors/{monitor_id}", json={"description": _RUNBOOK})
+    paused = await client.post(f"/v1/monitors/{monitor_id}/pause")
+    assert paused.status_code == 200
+    _assert_monitor_body(paused.json())
+    assert paused.json()["description"] == _RUNBOOK
+    resumed = await client.post(f"/v1/monitors/{monitor_id}/resume")
+    assert resumed.status_code == 200
+    assert resumed.json()["description"] == _RUNBOOK
+    events = await _events(uuid.UUID(monitor_id))
+    assert [event["type"] for event in events] == ["monitor.paused", "monitor.resumed"]
+    assert all("description" not in event["payload"] for event in events)
+    assert _RUNBOOK not in caplog.text
+
+    channel = await client.post("/v1/channels", json=_channel_body("Slack", _SLACK))
+    assert channel.status_code == 201
+    replaced = await client.put(
+        f"/v1/monitors/{monitor_id}/channels",
+        json={"channel_ids": [channel.json()["id"]]},
+    )
+    assert replaced.status_code == 200
+    _assert_monitor_body(replaced.json())
+    assert replaced.json()["description"] == _RUNBOOK
+    assert replaced.json()["channels_customized"] is True

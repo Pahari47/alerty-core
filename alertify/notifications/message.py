@@ -32,14 +32,16 @@ class AlertMessage:
         monitor_id: uuid.UUID,
         workspace_id: uuid.UUID,
         body: str | None = None,
+        description: str | None = None,
     ) -> None:
         self.monitor_name = monitor_name
         self.event_type = event_type
         self.occurred_at = occurred_at
         self.monitor_id = monitor_id
         self.workspace_id = workspace_id
-        # Empty is the same as a missing body. The value is not logged.
+        # Empty is the same as a missing value. Neither text is logged.
         self.body = body if body else None
+        self.description = description if description else None
 
     @property
     def sentence(self) -> str:
@@ -57,9 +59,12 @@ class AlertMessage:
     def text(self) -> str:
         """Sentence plus the UTC time, for email, Slack, and Telegram.
 
-        A stored body follows after a blank line. The body is not logged.
+        A runbook line follows when a description was stored. A stored body
+        follows after a blank line. Neither value is logged.
         """
         line = f"{self.sentence} {self.occurred_stamp}"
+        if self.description is not None:
+            line = f"{line}\nRunbook: {self.description}"
         if self.body is None:
             return line
         return f"{line}\n\n{self.body}"
@@ -78,4 +83,6 @@ class AlertMessage:
         }
         if self.body is not None:
             payload["body"] = self.body
+        if self.description is not None:
+            payload["description"] = self.description
         return payload

@@ -29,6 +29,7 @@ from alertify.monitors.status import begin, mark_paused, mark_resumed
 from alertify.plans import MonitorCapacity, ScheduleAllowance, enforce_plan
 
 _NAME_MAX = 200
+_DESCRIPTION_MAX = 2000
 _TAG_MAX = 32
 _TAG_LIMIT = 10
 _TAG_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
@@ -54,13 +55,16 @@ async def create_monitor(
     schedule: object,
     now: datetime,
     only_post: bool = False,
+    description: str | None = None,
 ) -> Monitor:
     """Insert a heartbeat monitor and its badge. An interval waits for the first ping.
 
     The workspace plan is checked for capacity, then for the schedule.
     Each tag gets a badge when that workspace does not have one yet.
     Status stays new and no event is written. ``only_post`` defaults to false,
-    so GET and POST both record until it is turned on.
+    so GET and POST both record until it is turned on. ``description`` is an
+    optional runbook. Blank and whitespace-only are stored as null. The text
+    is not logged.
     """
     cleaned_name = _require_name(name)
     cleaned_tags = _normalize_tags(tags)
@@ -81,6 +85,7 @@ async def create_monitor(
         tags=cleaned_tags,
         channels_customized=False,
         only_post=_require_only_post(only_post),
+        description=_normalize_description(description),
         ping_token=secrets.token_urlsafe(32),
     )
     begin(monitor)
@@ -148,6 +153,7 @@ async def update_monitor(
     tags: list[str] | None | _UnsetType = _UNSET,
     schedule: object | None = _UNSET,
     only_post: bool | _UnsetType = _UNSET,
+    description: str | None | _UnsetType = _UNSET,
 ) -> Monitor:
     """Apply the fields that were sent. Omitted fields stay as they are.
 
@@ -156,10 +162,15 @@ async def update_monitor(
     A schedule is checked against the plan only when the stored schedule changes.
     Saving tags creates a badge for each tag that does not have one yet.
     Status is not changed and no event is written here. An omitted
-    ``only_post`` leaves the stored flag as it is.
+    ``only_post`` leaves the stored flag as it is. An omitted ``description``
+    leaves the stored runbook. ``None`` or a blank string clears it. The text
+    is not logged.
     """
     monitor = await get_monitor(session, workspace_id, monitor_id)
     new_only_post = _UNSET if isinstance(only_post, _UnsetType) else _require_only_post(only_post)
+    new_description = (
+        _UNSET if isinstance(description, _UnsetType) else _normalize_description(description)
+    )
     new_name = _UNSET if isinstance(name, _UnsetType) else _require_name(name)
     new_grace = (
         _UNSET
@@ -187,6 +198,8 @@ async def update_monitor(
         monitor.grace_period_seconds = new_grace
     if isinstance(new_only_post, bool):
         monitor.only_post = new_only_post
+    if not isinstance(new_description, _UnsetType):
+        monitor.description = new_description
     if schedule is not _UNSET or not isinstance(grace_period_seconds, _UnsetType):
         monitor.next_expected_at = _deadline_after_schedule_change(monitor, now)
 
@@ -239,6 +252,20 @@ async def resume_monitor(
     await mark_resumed(session, monitor, now)
     await session.refresh(monitor)
     return monitor
+
+
+def _normalize_description(value: object) -> str | None:
+    """Blank and whitespace-only become null. The text is not logged."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise InvalidMonitor("Description must be a string.")
+    trimmed = value.strip()
+    if not trimmed:
+        return None
+    if len(trimmed) > _DESCRIPTION_MAX:
+        raise InvalidMonitor("Description must be at most 2000 characters.")
+    return trimmed
 
 
 def _require_only_post(value: object) -> bool:
