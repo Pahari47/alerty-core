@@ -312,6 +312,8 @@ async def test_webhook_posts_json_and_bearer_only_with_a_secret() -> None:
         ("email", {"to": "not-an-email"}),
         ("slack", {}),
         ("slack", {"webhook_url": "http://hooks.slack.com/services/T/B/x"}),
+        ("discord", {}),
+        ("discord", {"webhook_url": "http://discord.com/api/webhooks/1/secret"}),
         ("telegram", {"bot_token": _TELEGRAM_TOKEN}),
         ("telegram", {"bot_token": "", "chat_id": "42"}),
         ("telegram", {"bot_token": _TELEGRAM_TOKEN, "chat_id": 42}),

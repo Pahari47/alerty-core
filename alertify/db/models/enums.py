@@ -67,6 +67,7 @@ class ChannelType(StrEnum):
     SLACK = "slack"
     TELEGRAM = "telegram"
     WEBHOOK = "webhook"
+    DISCORD = "discord"
 
 
 class AlertMode(StrEnum):

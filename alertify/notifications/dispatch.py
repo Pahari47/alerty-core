@@ -2,7 +2,7 @@
 
 from alertify.db.models.delivery import Channel
 from alertify.db.models.enums import ChannelType
-from alertify.notifications.channels import email, slack, telegram, webhook
+from alertify.notifications.channels import discord, email, slack, telegram, webhook
 from alertify.notifications.errors import DeliveryError
 from alertify.notifications.message import AlertMessage
 from alertify.notifications.transport import Transport, default_transport
@@ -12,6 +12,7 @@ _SENDERS = {
     ChannelType.SLACK.value: slack.send,
     ChannelType.TELEGRAM.value: telegram.send,
     ChannelType.WEBHOOK.value: webhook.send,
+    ChannelType.DISCORD.value: discord.send,
 }
 
 

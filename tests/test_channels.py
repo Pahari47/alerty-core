@@ -35,6 +35,7 @@ _DOWN_AND_RECOVERY = "down_and_recovery"
 _DOWN_ONLY = "down_only"
 _INTERVAL = {"type": "interval", "every": 30, "unit": "minutes"}
 _SLACK_URL = "https://hooks.slack.com/services/T00/B00/secret"
+_DISCORD_URL = "https://discord.com/api/webhooks/111/secret-discord-token"
 _TOKEN = "123456:ABC"
 _WEBHOOK_URL = "https://ops.example.com/hooks/alertify"
 _SECRET = "top-secret"
@@ -143,6 +144,12 @@ async def test_create_each_channel_type_and_reject_invalid_config(client: AsyncC
         {"name": "Slack", "type": "slack", "config": {"webhook_url": "http://hooks.slack.com/x"}},
         {"name": "Slack", "type": "slack", "config": {"webhook_url": "https://"}},
         {
+            "name": "Discord",
+            "type": "discord",
+            "config": {"webhook_url": "http://discord.com/api/webhooks/1/secret"},
+        },
+        {"name": "Discord", "type": "discord", "config": {"webhook_url": "https://"}},
+        {
             "name": "Telegram",
             "type": "telegram",
             "config": {"bot_token": "   ", "chat_id": "42"},
@@ -202,6 +209,13 @@ async def test_create_each_channel_type_and_reject_invalid_config(client: AsyncC
             "slack",
             {"webhook_url": f"  {_SLACK_URL}  "},
             {"webhook_url": _SLACK_URL},
+            True,
+        ),
+        (
+            "  Ops discord  ",
+            "discord",
+            {"webhook_url": f"  {_DISCORD_URL}  ", "note": "drop me"},
+            {"webhook_url": _DISCORD_URL},
             True,
         ),
         (
@@ -471,6 +485,20 @@ async def test_deliver_test_alert_sends_the_fixed_sentence(
             "method": "POST",
             "url": _SLACK_URL,
             "json": {"text": _TEST_TEXT},
+            "headers": {},
+        }
+    ]
+
+    discord = _FakeTransport()
+    await deliver_test_alert(
+        _unsaved("discord", {"webhook_url": _DISCORD_URL}, enabled=False),
+        discord,
+    )
+    assert discord.requests == [
+        {
+            "method": "POST",
+            "url": _DISCORD_URL,
+            "json": {"content": _TEST_TEXT},
             "headers": {},
         }
     ]
