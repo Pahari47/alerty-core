@@ -81,7 +81,7 @@ class AlertMessage:
 
     @property
     def text(self) -> str:
-        """Sentence plus the UTC time, for email, Slack, Telegram, Discord, ntfy, and PagerDuty.
+        """Sentence plus the UTC time, for email, Slack, Telegram, Discord, ntfy, PagerDuty, and Microsoft Teams.
 
         A runbook line follows when a description was stored. A stored body
         follows after a blank line. Neither value is logged.

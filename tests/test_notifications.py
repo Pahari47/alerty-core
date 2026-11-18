@@ -326,6 +326,8 @@ async def test_webhook_posts_json_and_bearer_only_with_a_secret() -> None:
         ("pagerduty", {"integration_key": ""}),
         ("pagerduty", {"integration_key": "bad key"}),
         ("pagerduty", {"integration_key": "x" * 65}),
+        ("msteams", {}),
+        ("msteams", {"webhook_url": "http://outlook.office.com/webhook/secret"}),
         ("telegram", {"bot_token": _TELEGRAM_TOKEN}),
         ("telegram", {"bot_token": "", "chat_id": "42"}),
         ("telegram", {"bot_token": _TELEGRAM_TOKEN, "chat_id": 42}),

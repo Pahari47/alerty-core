@@ -70,6 +70,7 @@ class ChannelType(StrEnum):
     DISCORD = "discord"
     NTFY = "ntfy"
     PAGERDUTY = "pagerduty"
+    MSTEAMS = "msteams"
 
 
 class AlertMode(StrEnum):
