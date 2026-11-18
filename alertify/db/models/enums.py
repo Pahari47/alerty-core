@@ -54,6 +54,12 @@ class PingKind(StrEnum):
     START = "start"
     FAIL = "fail"
     LOG = "log"
+    IGNORED = "ignored"
+
+
+class KeywordNoMatch(StrEnum):
+    FAILURE = "failure"
+    IGNORE = "ignore"
 
 
 class ChannelType(StrEnum):

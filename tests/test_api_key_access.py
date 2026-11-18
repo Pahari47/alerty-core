@@ -41,6 +41,11 @@ _MONITOR_PUBLIC = {
     "channel_ids",
     "only_post",
     "description",
+    "keyword_filtering",
+    "failure_keywords",
+    "success_keywords",
+    "start_keywords",
+    "keyword_no_match",
     "badge_token",
     "badge_url",
     "tag_badges",
@@ -181,6 +186,11 @@ async def test_read_only_key_lists_monitors_and_incidents_without_ping_url(
         assert nightly["slug"] == "nightly"
         assert nightly["running"] is False
         assert nightly["description"] is None
+        assert nightly["keyword_filtering"] is False
+        assert nightly["failure_keywords"] == ""
+        assert nightly["success_keywords"] == ""
+        assert nightly["start_keywords"] == ""
+        assert nightly["keyword_no_match"] == "failure"
         assert nightly["last_ping_at"] is None
         assert isinstance(nightly["badge_url"], str)
         assert nightly["badge_url"].endswith(nightly["badge_token"])
@@ -190,6 +200,11 @@ async def test_read_only_key_lists_monitors_and_incidents_without_ping_url(
         assert plain["slug"] is None
         assert plain["project_id"] is None
         assert plain["description"] is None
+        assert plain["keyword_filtering"] is False
+        assert plain["failure_keywords"] == ""
+        assert plain["success_keywords"] == ""
+        assert plain["start_keywords"] == ""
+        assert plain["keyword_no_match"] == "failure"
         assert plain["last_ping_at"] is None
         assert plain["tag_badges"] == []
         _assert_no_ping(monitors.text, ping_token, ping_url, slug_ping_url, ping_key)

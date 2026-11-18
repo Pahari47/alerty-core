@@ -49,6 +49,11 @@ _RESPONSE_KEYS = {
     "channel_ids",
     "only_post",
     "description",
+    "keyword_filtering",
+    "failure_keywords",
+    "success_keywords",
+    "start_keywords",
+    "keyword_no_match",
     "badge_token",
     "badge_url",
     "tag_badges",
@@ -180,6 +185,11 @@ def _assert_monitor_body(body: dict[str, object]) -> None:
     assert isinstance(body["running"], bool)
     assert isinstance(body["only_post"], bool)
     assert body["description"] is None or isinstance(body["description"], str)
+    assert isinstance(body["keyword_filtering"], bool)
+    assert isinstance(body["failure_keywords"], str)
+    assert isinstance(body["success_keywords"], str)
+    assert isinstance(body["start_keywords"], str)
+    assert body["keyword_no_match"] in {"failure", "ignore"}
     assert isinstance(body["ping_token"], str)
     assert len(body["ping_token"]) >= 32
     assert body["ping_url"] == _ping_url(str(body["ping_token"]))
@@ -1359,3 +1369,140 @@ async def test_slug_is_optional_and_needs_a_project(client: AsyncClient) -> None
     by_id = {row["id"]: row for row in listed.json()}
     assert by_id[monitor_id]["slug"] is None
     assert by_id[str(duplicate.json()["id"])]["slug"] == "database-backup"
+
+
+async def test_keyword_fields_default_and_patch_only_what_was_sent(client: AsyncClient) -> None:
+    await _signup(client, email="keywords@example.com")
+    created = await client.post("/v1/monitors", json=_body())
+    assert created.status_code == 201
+    body = created.json()
+    _assert_monitor_body(body)
+    assert body["keyword_filtering"] is False
+    assert body["failure_keywords"] == ""
+    assert body["success_keywords"] == ""
+    assert body["start_keywords"] == ""
+    assert body["keyword_no_match"] == "failure"
+    monitor_id = body["id"]
+
+    listed = await client.get("/v1/monitors")
+    assert listed.status_code == 200
+    assert listed.json()[0]["keyword_filtering"] is False
+    assert listed.json()[0]["keyword_no_match"] == "failure"
+    fetched = await client.get(f"/v1/monitors/{monitor_id}")
+    assert fetched.status_code == 200
+    assert fetched.json()["failure_keywords"] == ""
+
+    renamed = await client.patch(f"/v1/monitors/{monitor_id}", json={"name": "Renamed"})
+    assert renamed.status_code == 200
+    assert renamed.json()["name"] == "Renamed"
+    assert renamed.json()["keyword_filtering"] is False
+    assert renamed.json()["failure_keywords"] == ""
+    assert renamed.json()["keyword_no_match"] == "failure"
+
+    one_list = await client.patch(
+        f"/v1/monitors/{monitor_id}",
+        json={"failure_keywords": "disk full"},
+    )
+    assert one_list.status_code == 200
+    assert one_list.json()["failure_keywords"] == "disk full"
+    assert one_list.json()["success_keywords"] == ""
+    assert one_list.json()["start_keywords"] == ""
+    assert one_list.json()["keyword_filtering"] is False
+    assert one_list.json()["keyword_no_match"] == "failure"
+    assert one_list.json()["name"] == "Renamed"
+
+    exact = "a" * 2000
+    turned_on = await client.patch(
+        f"/v1/monitors/{monitor_id}",
+        json={
+            "keyword_filtering": True,
+            "success_keywords": " Backup successful ",
+            "start_keywords": exact,
+            "keyword_no_match": "ignore",
+        },
+    )
+    assert turned_on.status_code == 200
+    assert turned_on.json()["keyword_filtering"] is True
+    assert turned_on.json()["failure_keywords"] == "disk full"
+    assert turned_on.json()["success_keywords"] == " Backup successful "
+    assert turned_on.json()["start_keywords"] == exact
+    assert turned_on.json()["keyword_no_match"] == "ignore"
+
+    explicit = await client.post(
+        "/v1/monitors",
+        json=_body(
+            name="Filtered",
+            keyword_filtering=True,
+            failure_keywords="disk full",
+            success_keywords="Backup successful",
+            start_keywords="run started",
+            keyword_no_match="ignore",
+        ),
+    )
+    assert explicit.status_code == 201
+    explicit_body = explicit.json()
+    _assert_monitor_body(explicit_body)
+    assert explicit_body["keyword_filtering"] is True
+    assert explicit_body["failure_keywords"] == "disk full"
+    assert explicit_body["success_keywords"] == "Backup successful"
+    assert explicit_body["start_keywords"] == "run started"
+    assert explicit_body["keyword_no_match"] == "ignore"
+
+    before = await _count(Monitor)
+    bad_bool = await client.post(
+        "/v1/monitors",
+        json=_body(name="Bad", keyword_filtering="yes"),
+    )
+    bad_null = await client.patch(
+        f"/v1/monitors/{monitor_id}",
+        json={"keyword_filtering": None},
+    )
+    bad_number = await client.patch(
+        f"/v1/monitors/{monitor_id}",
+        json={"keyword_filtering": 1},
+    )
+    too_long = await client.patch(
+        f"/v1/monitors/{monitor_id}",
+        json={"success_keywords": "b" * 2001},
+    )
+    too_long_create = await client.post(
+        "/v1/monitors",
+        json=_body(name="Long", failure_keywords="c" * 2001),
+    )
+    bad_match = await client.patch(
+        f"/v1/monitors/{monitor_id}",
+        json={"keyword_no_match": "skip"},
+    )
+    null_match = await client.patch(
+        f"/v1/monitors/{monitor_id}",
+        json={"keyword_no_match": None},
+    )
+    null_list = await client.patch(
+        f"/v1/monitors/{monitor_id}",
+        json={"failure_keywords": None},
+    )
+    assert bad_bool.status_code == 422
+    assert bad_null.status_code == 422
+    assert bad_number.status_code == 422
+    assert too_long.status_code == 422
+    assert too_long_create.status_code == 422
+    assert bad_match.status_code == 422
+    assert null_match.status_code == 422
+    assert null_list.status_code == 422
+    assert await _count(Monitor) == before
+
+    kept = (await client.get(f"/v1/monitors/{monitor_id}")).json()
+    assert kept["keyword_filtering"] is True
+    assert kept["failure_keywords"] == "disk full"
+    assert kept["success_keywords"] == " Backup successful "
+    assert kept["start_keywords"] == exact
+    assert kept["keyword_no_match"] == "ignore"
+
+    paused = await client.post(f"/v1/monitors/{monitor_id}/pause")
+    assert paused.status_code == 200
+    assert paused.json()["keyword_filtering"] is True
+    assert paused.json()["keyword_no_match"] == "ignore"
+    resumed = await client.post(f"/v1/monitors/{monitor_id}/resume")
+    assert resumed.status_code == 200
+    assert resumed.json()["start_keywords"] == exact
+    assert resumed.json()["failure_keywords"] == "disk full"

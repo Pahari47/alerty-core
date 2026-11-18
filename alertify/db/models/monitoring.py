@@ -32,6 +32,7 @@ from alertify.db.base import (
 from alertify.db.models.enums import (
     BadgeKind,
     CheckType,
+    KeywordNoMatch,
     MonitorStatus,
     PingKind,
     ScheduleType,
@@ -126,6 +127,13 @@ class Monitor(Base):
             "AND char_length(slug) <= 100)",
             name="slug_shape",
         ),
+        CheckConstraint(
+            "char_length(failure_keywords) <= 2000 "
+            "AND char_length(success_keywords) <= 2000 "
+            "AND char_length(start_keywords) <= 2000",
+            name="keyword_lists",
+        ),
+        values_in("keyword_no_match", KeywordNoMatch, "keyword_no_match"),
         Index(
             "ix_monitors_due",
             "next_expected_at",
@@ -188,6 +196,41 @@ class Monitor(Base):
         Text,
         nullable=True,
         comment="Optional runbook. Null when there is none.",
+    )
+    keyword_filtering: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+        comment="When true, a POST of the success URL is classified by keyword lists.",
+    )
+    failure_keywords: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        default="",
+        server_default=text("''"),
+        comment="Comma-separated failure substrings. Empty matches nothing.",
+    )
+    success_keywords: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        default="",
+        server_default=text("''"),
+        comment="Comma-separated success substrings. Empty matches nothing.",
+    )
+    start_keywords: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        default="",
+        server_default=text("''"),
+        comment="Comma-separated start substrings. Empty matches nothing.",
+    )
+    keyword_no_match: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default=KeywordNoMatch.FAILURE.value,
+        server_default=sql_string(KeywordNoMatch.FAILURE.value),
+        comment="failure or ignore when no keyword list matches a filtered POST.",
     )
     slug: Mapped[str | None] = mapped_column(
         String(100),

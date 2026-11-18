@@ -14,7 +14,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from alertify.badges import ensure_monitor_badge, ensure_tag_badges
-from alertify.db.models.enums import CheckType, MonitorStatus, ScheduleType
+from alertify.db.models.enums import CheckType, KeywordNoMatch, MonitorStatus, ScheduleType
 from alertify.db.models.monitoring import Monitor, Project
 from alertify.monitors.errors import InvalidMonitor, MonitorNotFound, ProjectNotFound
 from alertify.monitors.schedule import (
@@ -37,6 +37,7 @@ from alertify.plans import (
 
 _NAME_MAX = 200
 _DESCRIPTION_MAX = 2000
+_KEYWORD_MAX = 2000
 _TAG_MAX = 32
 _TAG_LIMIT = 10
 _TAG_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
@@ -68,6 +69,11 @@ async def create_monitor(
     only_post: bool = False,
     description: str | None = None,
     slug: str | None = None,
+    keyword_filtering: bool = False,
+    failure_keywords: str = "",
+    success_keywords: str = "",
+    start_keywords: str = "",
+    keyword_no_match: str = KeywordNoMatch.FAILURE.value,
 ) -> Monitor:
     """Insert a heartbeat monitor and its badge. An interval waits for the first ping.
 
@@ -78,6 +84,8 @@ async def create_monitor(
     optional runbook. Blank and whitespace-only are stored as null. The text
     is not logged. ``slug`` is stored only when the monitor has a project.
     Omit it, or send one without a project, and the stored value is null.
+    Keyword filtering defaults to off, with three empty lists and
+    ``keyword_no_match`` failure. The lists are stored as given.
     """
     cleaned_name = _require_name(name)
     cleaned_tags = _normalize_tags(tags)
@@ -101,6 +109,11 @@ async def create_monitor(
         only_post=_require_only_post(only_post),
         description=_normalize_description(description),
         slug=stored_slug,
+        keyword_filtering=_require_keyword_filtering(keyword_filtering),
+        failure_keywords=_require_keyword_list(failure_keywords),
+        success_keywords=_require_keyword_list(success_keywords),
+        start_keywords=_require_keyword_list(start_keywords),
+        keyword_no_match=_require_keyword_no_match(keyword_no_match),
         ping_token=secrets.token_urlsafe(32),
     )
     begin(monitor)
@@ -202,6 +215,11 @@ async def update_monitor(
     only_post: bool | _UnsetType = _UNSET,
     description: str | None | _UnsetType = _UNSET,
     slug: str | None | _UnsetType = _UNSET,
+    keyword_filtering: bool | _UnsetType = _UNSET,
+    failure_keywords: str | _UnsetType = _UNSET,
+    success_keywords: str | _UnsetType = _UNSET,
+    start_keywords: str | _UnsetType = _UNSET,
+    keyword_no_match: str | _UnsetType = _UNSET,
 ) -> Monitor:
     """Apply the fields that were sent. Omitted fields stay as they are.
 
@@ -214,9 +232,30 @@ async def update_monitor(
     An omitted ``description`` leaves the stored runbook. ``None`` or a blank
     string clears it. The text is not logged. An omitted ``slug`` leaves the
     stored slug. ``None`` clears it. A slug cannot be kept without a project.
+    An omitted keyword field leaves that stored value. A present list is
+    stored as given, including an empty string.
     """
     monitor = await get_monitor(session, workspace_id, monitor_id)
     new_only_post = _UNSET if isinstance(only_post, _UnsetType) else _require_only_post(only_post)
+    new_filtering = (
+        _UNSET
+        if isinstance(keyword_filtering, _UnsetType)
+        else _require_keyword_filtering(keyword_filtering)
+    )
+    new_failure = (
+        _UNSET if isinstance(failure_keywords, _UnsetType) else _require_keyword_list(failure_keywords)
+    )
+    new_success = (
+        _UNSET if isinstance(success_keywords, _UnsetType) else _require_keyword_list(success_keywords)
+    )
+    new_start = (
+        _UNSET if isinstance(start_keywords, _UnsetType) else _require_keyword_list(start_keywords)
+    )
+    new_no_match = (
+        _UNSET
+        if isinstance(keyword_no_match, _UnsetType)
+        else _require_keyword_no_match(keyword_no_match)
+    )
     new_description = (
         _UNSET if isinstance(description, _UnsetType) else _normalize_description(description)
     )
@@ -252,6 +291,16 @@ async def update_monitor(
         monitor.grace_period_seconds = new_grace
     if isinstance(new_only_post, bool):
         monitor.only_post = new_only_post
+    if isinstance(new_filtering, bool):
+        monitor.keyword_filtering = new_filtering
+    if isinstance(new_failure, str):
+        monitor.failure_keywords = new_failure
+    if isinstance(new_success, str):
+        monitor.success_keywords = new_success
+    if isinstance(new_start, str):
+        monitor.start_keywords = new_start
+    if isinstance(new_no_match, str):
+        monitor.keyword_no_match = new_no_match
     if not isinstance(new_description, _UnsetType):
         monitor.description = new_description
     if schedule is not _UNSET or not isinstance(grace_period_seconds, _UnsetType):
@@ -348,6 +397,27 @@ def _require_only_post(value: object) -> bool:
     if type(value) is not bool:
         raise InvalidMonitor("only_post must be true or false.")
     return value
+
+
+def _require_keyword_filtering(value: object) -> bool:
+    if type(value) is not bool:
+        raise InvalidMonitor("keyword_filtering must be true or false.")
+    return value
+
+
+def _require_keyword_list(value: object) -> str:
+    """Keep the list text. Matching trims each comma-separated piece later."""
+    if not isinstance(value, str):
+        raise InvalidMonitor("Keyword list must be a string.")
+    if len(value) > _KEYWORD_MAX:
+        raise InvalidMonitor("Keyword list must be at most 2000 characters.")
+    return value
+
+
+def _require_keyword_no_match(value: object) -> str:
+    if value not in (KeywordNoMatch.FAILURE.value, KeywordNoMatch.IGNORE.value):
+        raise InvalidMonitor("keyword_no_match must be failure or ignore.")
+    return str(value)
 
 
 def _require_name(name: object) -> str:

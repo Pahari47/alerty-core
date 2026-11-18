@@ -120,6 +120,11 @@ erDiagram
         bool channels_customized
         bool only_post
         text description "nullable"
+        bool keyword_filtering
+        text failure_keywords
+        text success_keywords
+        text start_keywords
+        string keyword_no_match
         string slug "nullable"
         string ping_token UK
         timestamptz next_expected_at "nullable"

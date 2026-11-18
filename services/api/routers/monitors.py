@@ -77,6 +77,11 @@ async def create_monitor_route(
             only_post=body.only_post,
             description=body.description,
             slug=body.slug,
+            keyword_filtering=body.keyword_filtering,
+            failure_keywords=body.failure_keywords,
+            success_keywords=body.success_keywords,
+            start_keywords=body.start_keywords,
+            keyword_no_match=body.keyword_no_match,
         )
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
@@ -354,6 +359,16 @@ def _updates(body: MonitorUpdateRequest) -> dict[str, object]:
         updates["description"] = body.description
     if "slug" in fields:
         updates["slug"] = body.slug
+    if "keyword_filtering" in fields:
+        updates["keyword_filtering"] = body.keyword_filtering
+    if "failure_keywords" in fields:
+        updates["failure_keywords"] = body.failure_keywords
+    if "success_keywords" in fields:
+        updates["success_keywords"] = body.success_keywords
+    if "start_keywords" in fields:
+        updates["start_keywords"] = body.start_keywords
+    if "keyword_no_match" in fields:
+        updates["keyword_no_match"] = body.keyword_no_match
     return updates
 
 

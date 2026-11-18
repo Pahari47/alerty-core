@@ -8,6 +8,7 @@ from pydantic import (
     BaseModel,
     Field,
     SerializerFunctionWrapHandler,
+    StrictBool,
     field_validator,
     model_serializer,
 )
@@ -23,6 +24,7 @@ from services.api.badge_drawing import badge_url_for
 _SECONDS_PER_HOUR = 3600
 _SECONDS_PER_MINUTE = 60
 _DESCRIPTION_MAX = 2000
+_KEYWORD_MAX = 2000
 _READ_ONLY_OMIT = ("ping_token", "ping_url", "slug_ping_url")
 
 
@@ -58,6 +60,11 @@ class MonitorCreateRequest(BaseModel):
     only_post: bool = False
     description: str | None = None
     slug: str | None = None
+    keyword_filtering: StrictBool = False
+    failure_keywords: str = Field(default="", max_length=_KEYWORD_MAX)
+    success_keywords: str = Field(default="", max_length=_KEYWORD_MAX)
+    start_keywords: str = Field(default="", max_length=_KEYWORD_MAX)
+    keyword_no_match: Literal["failure", "ignore"] = "failure"
 
     @field_validator("description")
     @classmethod
@@ -79,6 +86,11 @@ class MonitorUpdateRequest(BaseModel):
     only_post: bool = False
     description: str | None = None
     slug: str | None = None
+    keyword_filtering: StrictBool = False
+    failure_keywords: str = Field(default="", max_length=_KEYWORD_MAX)
+    success_keywords: str = Field(default="", max_length=_KEYWORD_MAX)
+    start_keywords: str = Field(default="", max_length=_KEYWORD_MAX)
+    keyword_no_match: Literal["failure", "ignore"] = "failure"
 
     @field_validator("description")
     @classmethod
@@ -139,6 +151,11 @@ class MonitorResponse(BaseModel):
     channel_ids: list[uuid.UUID]
     only_post: bool
     description: str | None
+    keyword_filtering: bool
+    failure_keywords: str
+    success_keywords: str
+    start_keywords: str
+    keyword_no_match: str
     badge_token: str
     badge_url: str
     tag_badges: list[TagBadgeResponse]
@@ -192,6 +209,11 @@ def to_monitor_response(
         channel_ids=stored,
         only_post=monitor.only_post,
         description=monitor.description,
+        keyword_filtering=monitor.keyword_filtering,
+        failure_keywords=monitor.failure_keywords,
+        success_keywords=monitor.success_keywords,
+        start_keywords=monitor.start_keywords,
+        keyword_no_match=monitor.keyword_no_match,
         badge_token=link.token,
         badge_url=badge_url_for(link.token),
         tag_badges=[
