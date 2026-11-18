@@ -32,6 +32,7 @@ from alertify.db.base import (
 from alertify.db.models.enums import (
     BadgeKind,
     CheckType,
+    KeywordNoMatch,
     MonitorStatus,
     PingKind,
     ScheduleType,
@@ -66,11 +67,23 @@ _SCHEDULE_SHAPE = (
 
 class Project(Base):
     __tablename__ = "projects"
-    __table_args__ = (not_blank("name", "name_not_blank"),)
+    __table_args__ = (
+        not_blank("name", "name_not_blank"),
+        CheckConstraint(
+            "ping_key = btrim(ping_key) AND char_length(ping_key) >= 32",
+            name="ping_key_secret",
+        ),
+    )
 
     id: Mapped[uuid.UUID] = uuid_pk()
     workspace_id: Mapped[uuid.UUID] = workspace_fk()
     name: Mapped[str] = mapped_column(String(200), nullable=False)
+    ping_key: Mapped[str] = mapped_column(
+        String(128),
+        nullable=False,
+        unique=True,
+        comment="Random secret for slug ping URLs. Not a monitor ping token or a badge token.",
+    )
     created_at: Mapped[datetime] = created_at_column()
     updated_at: Mapped[datetime] = updated_at_column()
 
@@ -100,6 +113,27 @@ class Monitor(Base):
             "ping_token = btrim(ping_token) AND char_length(ping_token) >= 32",
             name="ping_token_secret",
         ),
+        CheckConstraint(
+            "description IS NULL OR ("
+            "description = btrim(description) "
+            "AND char_length(description) > 0 "
+            "AND char_length(description) <= 2000)",
+            name="description_text",
+        ),
+        CheckConstraint(
+            "slug IS NULL OR ("
+            "project_id IS NOT NULL "
+            "AND slug ~ '^[a-z0-9_-]+$' "
+            "AND char_length(slug) <= 100)",
+            name="slug_shape",
+        ),
+        CheckConstraint(
+            "char_length(failure_keywords) <= 2000 "
+            "AND char_length(success_keywords) <= 2000 "
+            "AND char_length(start_keywords) <= 2000",
+            name="keyword_lists",
+        ),
+        values_in("keyword_no_match", KeywordNoMatch, "keyword_no_match"),
         Index(
             "ix_monitors_due",
             "next_expected_at",
@@ -158,6 +192,51 @@ class Monitor(Base):
         server_default=text("false"),
         comment="When true, only POST records a ping. GET and HEAD do not.",
     )
+    description: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        comment="Optional runbook. Null when there is none.",
+    )
+    keyword_filtering: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+        comment="When true, a POST of the success URL is classified by keyword lists.",
+    )
+    failure_keywords: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        default="",
+        server_default=text("''"),
+        comment="Comma-separated failure substrings. Empty matches nothing.",
+    )
+    success_keywords: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        default="",
+        server_default=text("''"),
+        comment="Comma-separated success substrings. Empty matches nothing.",
+    )
+    start_keywords: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        default="",
+        server_default=text("''"),
+        comment="Comma-separated start substrings. Empty matches nothing.",
+    )
+    keyword_no_match: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default=KeywordNoMatch.FAILURE.value,
+        server_default=sql_string(KeywordNoMatch.FAILURE.value),
+        comment="failure or ignore when no keyword list matches a filtered POST.",
+    )
+    slug: Mapped[str | None] = mapped_column(
+        String(100),
+        nullable=True,
+        comment="Optional name in the project slug ping URL. Null when the monitor has no slug.",
+    )
     ping_token: Mapped[str] = mapped_column(
         String(128),
         nullable=False,
@@ -200,6 +279,92 @@ class MonitorChannel(Base):
     channel_id: Mapped[uuid.UUID] = mapped_column(
         PgUUID(as_uuid=True),
         ForeignKey("channels.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    created_at: Mapped[datetime] = created_at_column()
+    updated_at: Mapped[datetime] = updated_at_column()
+
+
+class ChannelGroup(Base):
+    """A named bundle of channels in one workspace. It is not a send target."""
+
+    __tablename__ = "channel_groups"
+    __table_args__ = (
+        not_blank("name", "name_not_blank"),
+        UniqueConstraint(
+            "workspace_id",
+            "name",
+            name="uq_channel_groups_workspace_id_name",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    workspace_id: Mapped[uuid.UUID] = workspace_fk()
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    created_at: Mapped[datetime] = created_at_column()
+    updated_at: Mapped[datetime] = updated_at_column()
+
+
+class ChannelGroupChannel(Base):
+    """One channel in a group.
+
+    Deleting the group or the channel deletes this row. A group may have
+    no members after an update.
+    """
+
+    __tablename__ = "channel_group_channels"
+    __table_args__ = (
+        UniqueConstraint(
+            "group_id",
+            "channel_id",
+            name="uq_channel_group_channels_group_id_channel_id",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    workspace_id: Mapped[uuid.UUID] = workspace_fk()
+    group_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("channel_groups.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    channel_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("channels.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    created_at: Mapped[datetime] = created_at_column()
+    updated_at: Mapped[datetime] = updated_at_column()
+
+
+class MonitorChannelGroup(Base):
+    """A group attached to a monitor.
+
+    Attaching a group does not copy its channels into ``monitor_channels``.
+    Deleting the monitor or the group deletes this row.
+    """
+
+    __tablename__ = "monitor_channel_groups"
+    __table_args__ = (
+        UniqueConstraint(
+            "monitor_id",
+            "group_id",
+            name="uq_monitor_channel_groups_monitor_id_group_id",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    workspace_id: Mapped[uuid.UUID] = workspace_fk()
+    monitor_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("monitors.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    group_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("channel_groups.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )

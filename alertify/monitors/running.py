@@ -8,7 +8,7 @@ The latest start is the greatest ``received_at``, then the greatest id. A
 newer start replaces an older one. That start is closed by the first later
 success or fail that has the same run id (null matches null), a success with
 no run id, or any fail. A success with a different non-null run id does not
-close it. A log does not close it.
+close it. A log or an ignored ping does not close it.
 
 The comparison uses the start ping, not ``next_expected_at``. A paused
 monitor is never running. This read does not change status, incidents, or
@@ -89,6 +89,7 @@ def _open_start_statement(workspace_id: uuid.UUID, monitor_ids: list[uuid.UUID])
     )
     # Null matches null. A success with no rid closes a start that has one.
     # Any fail closes it. A different non-null success rid does not.
+    # A log or an ignored ping does not.
     same_run = Ping.rid.is_not_distinct_from(starts.c.rid)
     closes = or_(
         Ping.kind == PingKind.FAIL.value,

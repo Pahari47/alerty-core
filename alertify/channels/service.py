@@ -13,8 +13,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from alertify.channels.errors import ChannelNotFound, InvalidChannel
 from alertify.db.models.delivery import Channel
-from alertify.db.models.enums import ChannelType
-from alertify.notifications.channels import email, slack, telegram, webhook
+from alertify.db.models.enums import AlertMode, ChannelType
+from alertify.notifications.channels import (
+    apprise,
+    discord,
+    email,
+    msteams,
+    ntfy,
+    pagerduty,
+    slack,
+    telegram,
+    webhook,
+)
 from alertify.notifications.errors import DeliveryError
 from alertify.notifications.transport import Transport, default_transport
 from alertify.plans import ChannelAllowance, enforce_plan
@@ -36,6 +46,11 @@ _CONFIG = {
     ChannelType.SLACK.value: slack.stored_config,
     ChannelType.TELEGRAM.value: telegram.stored_config,
     ChannelType.WEBHOOK.value: webhook.stored_config,
+    ChannelType.DISCORD.value: discord.stored_config,
+    ChannelType.NTFY.value: ntfy.stored_config,
+    ChannelType.PAGERDUTY.value: pagerduty.stored_config,
+    ChannelType.MSTEAMS.value: msteams.stored_config,
+    ChannelType.APPRISE.value: apprise.stored_config,
 }
 
 _SENDERS = {
@@ -43,6 +58,11 @@ _SENDERS = {
     ChannelType.SLACK.value: slack.send,
     ChannelType.TELEGRAM.value: telegram.send,
     ChannelType.WEBHOOK.value: webhook.send,
+    ChannelType.DISCORD.value: discord.send,
+    ChannelType.NTFY.value: ntfy.send,
+    ChannelType.PAGERDUTY.value: pagerduty.send,
+    ChannelType.MSTEAMS.value: msteams.send,
+    ChannelType.APPRISE.value: apprise.send,
 }
 
 
@@ -57,6 +77,14 @@ class _TestAlert:
     def text(self) -> str:
         return _TEST_TEXT
 
+    @property
+    def kind(self) -> str:
+        return "test"
+
+    @property
+    def dedup_key(self) -> None:
+        return None
+
     def webhook_body(self) -> dict[str, str]:
         return {"event": "channel.test", "message": _TEST_TEXT}
 
@@ -69,14 +97,17 @@ async def create_channel(
     type: str,
     config: object,
     enabled: bool = True,
+    alert_mode: str = AlertMode.DOWN_AND_RECOVERY.value,
 ) -> Channel:
     """Insert a channel. ``enabled`` defaults to true. Type cannot be changed later.
 
-    The workspace plan must allow ``type``. Updates and sends do not recheck it.
+    ``alert_mode`` defaults to down and recovery. The workspace plan must allow
+    ``type``. Updates and sends do not recheck the plan.
     """
     cleaned_name = _require_name(name)
     cleaned_type, stored = _require_config(type, config)
     cleaned_enabled = _require_enabled(enabled)
+    cleaned_mode = _require_alert_mode(alert_mode)
     await enforce_plan(session, workspace_id, ChannelAllowance(cleaned_type))
     channel = Channel(
         workspace_id=workspace_id,
@@ -84,6 +115,7 @@ async def create_channel(
         type=cleaned_type,
         config=stored,
         enabled=cleaned_enabled,
+        alert_mode=cleaned_mode,
     )
     session.add(channel)
     await session.flush()
@@ -113,8 +145,9 @@ async def update_channel(
     config: object = _UNSET,
     enabled: object = _UNSET,
     channel_type: object = _UNSET,
+    alert_mode: object = _UNSET,
 ) -> Channel:
-    """Change name, config, or enabled. A different type is rejected.
+    """Change name, config, enabled, or alert mode. A different type is rejected.
 
     Omitted fields stay as they are. Config is replaced, not merged.
     """
@@ -124,6 +157,7 @@ async def update_channel(
     new_name = _UNSET if name is _UNSET else _require_name(name)
     new_config = _UNSET if config is _UNSET else _require_config(channel.type, config)[1]
     new_enabled = _UNSET if enabled is _UNSET else _require_enabled(enabled)
+    new_mode = _UNSET if alert_mode is _UNSET else _require_alert_mode(alert_mode)
 
     if isinstance(new_name, str):
         channel.name = new_name
@@ -131,6 +165,8 @@ async def update_channel(
         channel.config = new_config
     if isinstance(new_enabled, bool):
         channel.enabled = new_enabled
+    if isinstance(new_mode, str):
+        channel.alert_mode = new_mode
     await session.flush()
     await session.refresh(channel)
     return channel
@@ -208,6 +244,14 @@ def _require_enabled(enabled: object) -> bool:
     if not isinstance(enabled, bool):
         raise InvalidChannel("Enabled must be a boolean.")
     return enabled
+
+
+def _require_alert_mode(alert_mode: object) -> str:
+    if alert_mode == AlertMode.DOWN_AND_RECOVERY.value:
+        return AlertMode.DOWN_AND_RECOVERY.value
+    if alert_mode == AlertMode.DOWN_ONLY.value:
+        return AlertMode.DOWN_ONLY.value
+    raise InvalidChannel("Invalid alert mode.")
 
 
 def _require_config(channel_type: object, config: object) -> tuple[str, dict[str, Any]]:

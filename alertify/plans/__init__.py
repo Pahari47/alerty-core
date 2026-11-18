@@ -8,6 +8,7 @@ from alertify.plans.policy import (
     ScheduleAllowance,
     default_plan_id,
     enforce_plan,
+    minimum_interval_seconds,
 )
 
 __all__ = [
@@ -19,4 +20,5 @@ __all__ = [
     "ScheduleAllowance",
     "default_plan_id",
     "enforce_plan",
+    "minimum_interval_seconds",
 ]

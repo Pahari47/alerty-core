@@ -18,11 +18,20 @@ _CREATE_KEYS = {
     "name",
     "prefix",
     "key",
+    "access",
     "created_at",
     "last_used_at",
     "revoked_at",
 }
-_LIST_KEYS = {"id", "name", "prefix", "created_at", "last_used_at", "revoked_at"}
+_LIST_KEYS = {
+    "id",
+    "name",
+    "prefix",
+    "access",
+    "created_at",
+    "last_used_at",
+    "revoked_at",
+}
 _INTERVAL = {"type": "interval", "every": 30, "unit": "minutes"}
 
 
@@ -62,6 +71,7 @@ async def _stored_key(key_id: uuid.UUID) -> dict[str, object]:
             "name": row.name,
             "key_prefix": row.key_prefix,
             "key_hash": row.key_hash,
+            "access": row.access,
             "last_used_at": row.last_used_at,
             "revoked_at": row.revoked_at,
             "created_by_user_id": row.created_by_user_id,
@@ -79,6 +89,7 @@ async def test_create_stores_hash_and_list_omits_secret(client: AsyncClient) -> 
     body = created.json()
     assert set(body) == _CREATE_KEYS
     assert body["name"] == "CI"
+    assert body["access"] == "write"
     assert body["last_used_at"] is None
     assert body["revoked_at"] is None
     raw = body["key"]
@@ -93,6 +104,7 @@ async def test_create_stores_hash_and_list_omits_secret(client: AsyncClient) -> 
     assert stored["key_hash"] == digest
     assert stored["key_prefix"] == body["prefix"]
     assert stored["name"] == "CI"
+    assert stored["access"] == "write"
     assert stored["created_by_user_id"] == user_id
     assert stored["last_used_at"] is None
     assert stored["revoked_at"] is None
@@ -107,6 +119,7 @@ async def test_create_stores_hash_and_list_omits_secret(client: AsyncClient) -> 
     assert set(rows[0]) == _LIST_KEYS
     assert rows[0]["id"] == body["id"]
     assert rows[0]["prefix"] == body["prefix"]
+    assert rows[0]["access"] == "write"
     assert raw not in str(rows[0])
 
 
@@ -155,7 +168,9 @@ async def test_bearer_key_can_call_workspace_routes(client: AsyncClient) -> None
         assert pings.status_code == 200
         assert incidents.status_code == 200
         assert isinstance(pings.json(), list)
-        assert isinstance(incidents.json(), list)
+        payload = incidents.json()
+        assert isinstance(payload, dict)
+        assert isinstance(payload["incidents"], list)
 
         channel = await bearer.post(
             "/v1/channels",
@@ -242,6 +257,7 @@ async def test_revoke_hides_the_key_and_rejects_a_second_revoke(
     assert revoked.json()["id"] == key_id
     assert revoked.json()["prefix"] == body["prefix"]
     assert revoked.json()["revoked_at"] is not None
+    assert revoked.json()["access"] == "write"
     assert "key" not in revoked.json()
 
     again = await client.post(f"/v1/api-keys/{key_id}/revoke")

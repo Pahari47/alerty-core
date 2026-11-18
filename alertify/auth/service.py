@@ -16,7 +16,7 @@ from alertify.auth.errors import (
 )
 from alertify.auth.google import GoogleClaims
 from alertify.auth.passwords import hash_password, password_matches
-from alertify.db.models.enums import MemberRole
+from alertify.db.models.enums import ApiKeyAccess, MemberRole
 from alertify.db.models.identity import User, Workspace, WorkspaceMember
 from alertify.db.models.plan import Plan
 from alertify.workspaces import create_owner_workspace
@@ -33,6 +33,12 @@ class AuthContext:
     workspace: Workspace
     role: str
     plan_name: str
+    # A session cookie is always write. An API key is read or write.
+    access: str = ApiKeyAccess.WRITE.value
+
+    @property
+    def is_write(self) -> bool:
+        return self.access == ApiKeyAccess.WRITE.value
 
 
 def normalize_email(email: str) -> str:
@@ -192,16 +198,24 @@ async def _context(
     user: User,
     workspace: Workspace,
     role: str,
+    access: str = ApiKeyAccess.WRITE.value,
 ) -> AuthContext | None:
     """Context for this workspace, or None when its plan row is missing.
 
     A missing plan is the same failure as a workspace that cannot be loaded:
     the caller gets no context, and does not get an empty plan name.
+    ``access`` stays write for a session. API key auth passes the key's access.
     """
     plan_name = await session.scalar(select(Plan.name).where(Plan.id == workspace.plan_id))
     if plan_name is None:
         return None
-    return AuthContext(user=user, workspace=workspace, role=role, plan_name=plan_name)
+    return AuthContext(
+        user=user,
+        workspace=workspace,
+        role=role,
+        plan_name=plan_name,
+        access=access,
+    )
 
 
 async def _require_context(

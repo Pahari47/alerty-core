@@ -70,6 +70,12 @@ async def enforce_plan(
     raise TypeError("Unknown plan check.")
 
 
+async def minimum_interval_seconds(session: AsyncSession, workspace_id: uuid.UUID) -> int:
+    """Return this workspace plan's minimum interval, in seconds."""
+    plan = await _load_plan(session, workspace_id, lock=False)
+    return plan.min_interval_seconds
+
+
 async def default_plan_id(session: AsyncSession) -> uuid.UUID:
     """Return the single default plan. Raise when the catalog has none."""
     plan_id = await session.scalar(select(Plan.id).where(Plan.is_default.is_(True)))

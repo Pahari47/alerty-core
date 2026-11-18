@@ -10,10 +10,18 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from alertify.db.models.enums import PingKind
-from alertify.db.models.monitoring import Monitor, Ping
-from alertify.monitors.service import get_monitor
+from alertify.db.models.monitoring import Monitor, Ping, Project
+from alertify.monitors.service import create_slug_monitor, get_monitor
+from alertify.monitors.slug import is_legal_slug
 from alertify.monitors.status import mark_failed, mark_started, mark_succeeded
-from alertify.pings.errors import OnlyPost, PingNotFound
+from alertify.pings.keywords import classify_filtered_success
+from alertify.pings.errors import (
+    AmbiguousSlug,
+    OnlyPost,
+    PingKeyNotFound,
+    PingNotFound,
+    SlugNotFound,
+)
 from alertify.plans import PingHistory, enforce_plan
 
 _LATEST = 50
@@ -45,9 +53,18 @@ async def record_ping(
     fail with that same run id is a start. A log stores the run id and never
     a duration. ``exit_code`` is stored only for an exit-code ping: 0 with a
     success, or 1 through 255 with a fail. None stores null, which is what a
-    plain success, start, fail, or log uses. The code is not copied into
-    events. A log ping inserts the row and leaves status, the deadline,
-    ``last_ping_at``, and incidents unchanged. It writes no event.
+    plain success, start, fail, log, or ignored ping uses. The code is not
+    copied into events. A log ping inserts the row and leaves status, the
+    deadline, ``last_ping_at``, and incidents unchanged. It writes no event.
+    An ignored ping does the same: no duration, and it does not close a
+    running start.
+
+    When ``keyword_filtering`` is on, a POST whose route kind is success and
+    that has no exit code is classified from the stored body. Failure is
+    checked first, then success, then start. No match follows
+    ``keyword_no_match``. GET and HEAD stay success. Start, fail, log, and
+    exit-code pings keep the kind the route already chose. Filtering off
+    leaves that POST as success, including when keyword lists are stored.
 
     ``method`` is the HTTP method. Callers that are not HTTP pass the default
     POST, which records. The token is resolved before ``only_post`` is read.
@@ -60,36 +77,144 @@ async def record_ping(
     code = _require_exit_code(exit_code, ping_kind)
     http_method = _require_method(method)
     monitor = await _lock_by_token(session, token)
-    if monitor.only_post and http_method != "POST":
-        raise OnlyPost
-    duration_ms = None
-    if ping_kind in _COMPLETIONS:
-        duration_ms = await _paired_duration(session, monitor, run_id, moment)
-    session.add(
-        Ping(
-            workspace_id=monitor.workspace_id,
-            monitor_id=monitor.id,
-            kind=ping_kind.value,
-            received_at=moment,
-            body=_clean_body(body),
-            rid=run_id,
-            duration_ms=duration_ms,
-            exit_code=code,
+    await _record_locked(
+        session,
+        monitor,
+        ping_kind,
+        moment,
+        body=body,
+        rid=run_id,
+        exit_code=code,
+        method=http_method,
+    )
+    return monitor
+
+
+async def record_slug_ping(
+    session: AsyncSession,
+    ping_key: str,
+    slug: str,
+    kind: PingKind,
+    now: datetime,
+    *,
+    body: str | None = None,
+    rid: uuid.UUID | None = None,
+    exit_code: int | None = None,
+    method: str = "POST",
+    create: bool = False,
+) -> bool:
+    """Record one ping for this project's slug. Return true when a monitor was created.
+
+    The project row is locked, then the monitors that share the slug. Two or
+    more matches raise ``AmbiguousSlug`` and insert nothing, including when
+    ``create`` is true. No match raises ``SlugNotFound`` unless ``create`` is
+    true, in which case the monitor and the ping are written in this
+    transaction. The caller commits. An unknown ping key raises
+    ``PingKeyNotFound``. The key is not logged. Keyword filtering uses the
+    same rule as a token ping: only a POST of this success URL is classified.
+    """
+    moment = _require_aware(now)
+    ping_kind = _require_kind(kind)
+    run_id = _require_rid(rid)
+    code = _require_exit_code(exit_code, ping_kind)
+    http_method = _require_method(method)
+    if type(create) is not bool:
+        raise ValueError("create must be true or false")
+    if not is_legal_slug(slug):
+        raise ValueError("slug must match ^[a-z0-9_-]+$ and be at most 100 characters")
+    project = await _lock_project_by_ping_key(session, ping_key)
+    if project is None:
+        raise PingKeyNotFound
+    matches = list(
+        await session.scalars(
+            select(Monitor)
+            .where(
+                Monitor.workspace_id == project.workspace_id,
+                Monitor.project_id == project.id,
+                Monitor.slug == slug,
+            )
+            .with_for_update()
         )
     )
-    # The down or recovery event reads this ping. Flush it first.
-    await session.flush()
-    if ping_kind == PingKind.LOG:
-        return monitor
-    if ping_kind == PingKind.SUCCESS:
-        await mark_succeeded(session, monitor, moment)
-    elif ping_kind == PingKind.START:
-        await mark_started(session, monitor, moment)
-    elif ping_kind == PingKind.FAIL:
-        await mark_failed(session, monitor, moment)
+    created = False
+    if len(matches) >= 2:
+        raise AmbiguousSlug
+    if len(matches) == 1:
+        monitor = matches[0]
+    elif create:
+        monitor = await create_slug_monitor(session, project, slug, moment)
+        created = True
     else:
-        raise ValueError("Ping kind must be success, start, fail, or log.")
-    return monitor
+        raise SlugNotFound
+    await _record_locked(
+        session,
+        monitor,
+        ping_kind,
+        moment,
+        body=body,
+        rid=run_id,
+        exit_code=code,
+        method=http_method,
+    )
+    return created
+
+
+async def record_exit_or_slug(
+    session: AsyncSession,
+    secret: str,
+    segment: str,
+    now: datetime,
+    *,
+    body: str | None = None,
+    rid: uuid.UUID | None = None,
+    exit_code: int,
+    method: str = "POST",
+    create: bool = False,
+) -> bool:
+    """Record a two-segment ping whose second segment is a valid exit code.
+
+    A monitor token wins: the ping stores that exit code. When the first
+    segment is not a monitor token and is a project ping key, the second
+    segment is a slug success ping and the exit code is not stored, even when
+    the segment is a number. When it is neither, raise ``PingNotFound``.
+    """
+    moment = _require_aware(now)
+    code = _require_exit_code(exit_code, PingKind.SUCCESS if exit_code == 0 else PingKind.FAIL)
+    if code is None:
+        raise ValueError("exit_code is required")
+    kind = PingKind.SUCCESS if code == 0 else PingKind.FAIL
+    http_method = _require_method(method)
+    run_id = _require_rid(rid)
+    monitor = await session.scalar(
+        select(Monitor).where(Monitor.ping_token == secret).with_for_update()
+    )
+    if monitor is not None:
+        await _record_locked(
+            session,
+            monitor,
+            kind,
+            moment,
+            body=body,
+            rid=run_id,
+            exit_code=code,
+            method=http_method,
+        )
+        return False
+    try:
+        return await record_slug_ping(
+            session,
+            secret,
+            segment,
+            PingKind.SUCCESS,
+            moment,
+            body=body,
+            rid=run_id,
+            exit_code=None,
+            method=http_method,
+            create=create,
+        )
+    except PingKeyNotFound:
+        raise PingNotFound from None
 
 
 async def list_pings(
@@ -131,7 +256,7 @@ def _require_kind(kind: PingKind) -> PingKind:
     try:
         return PingKind(kind)
     except ValueError as exc:
-        raise ValueError("Ping kind must be success, start, fail, or log.") from exc
+        raise ValueError("Ping kind must be success, start, fail, log, or ignored.") from exc
 
 
 def _require_method(method: str) -> str:
@@ -182,9 +307,9 @@ async def _paired_duration(
 
     One indexed read while ``monitor`` is already locked. The row is the
     latest earlier start, success, or fail for this monitor and workspace
-    with the same run id. Null matches null. A log is ignored, so it cannot
-    sit between a start and its completion. A success or fail in that spot
-    means this completion has no pair.
+    with the same run id. Null matches null. A log or an ignored ping is left
+    out, so it cannot sit between a start and its completion. A success or
+    fail in that spot means this completion has no pair.
     """
     same_rid = Ping.rid.is_(None) if rid is None else Ping.rid == rid
     previous = await session.scalar(
@@ -207,6 +332,86 @@ async def _paired_duration(
 def _whole_milliseconds(delta: timedelta) -> int:
     """Whole milliseconds in ``delta``. A fraction of a millisecond is dropped."""
     return delta // timedelta(milliseconds=1)
+
+
+async def _record_locked(
+    session: AsyncSession,
+    monitor: Monitor,
+    kind: PingKind,
+    moment: datetime,
+    *,
+    body: str | None,
+    rid: uuid.UUID | None,
+    exit_code: int | None,
+    method: str,
+) -> None:
+    """Insert the ping and apply its rule. ``monitor`` is already the target row."""
+    if monitor.only_post and method != "POST":
+        raise OnlyPost
+    stored_body = _clean_body(body)
+    recorded = _filtered_kind(monitor, kind, method, exit_code, stored_body)
+    duration_ms = None
+    if recorded in _COMPLETIONS:
+        duration_ms = await _paired_duration(session, monitor, rid, moment)
+    session.add(
+        Ping(
+            workspace_id=monitor.workspace_id,
+            monitor_id=monitor.id,
+            kind=recorded.value,
+            received_at=moment,
+            body=stored_body,
+            rid=rid,
+            duration_ms=duration_ms,
+            exit_code=exit_code,
+        )
+    )
+    # The down or recovery event reads this ping. Flush it first.
+    await session.flush()
+    if recorded in (PingKind.LOG, PingKind.IGNORED):
+        return
+    if recorded == PingKind.SUCCESS:
+        await mark_succeeded(session, monitor, moment)
+    elif recorded == PingKind.START:
+        await mark_started(session, monitor, moment)
+    elif recorded == PingKind.FAIL:
+        await mark_failed(session, monitor, moment)
+    else:
+        raise ValueError("Ping kind must be success, start, fail, log, or ignored.")
+
+
+def _filtered_kind(
+    monitor: Monitor,
+    kind: PingKind,
+    method: str,
+    exit_code: int | None,
+    stored_body: str | None,
+) -> PingKind:
+    """Keep the route kind unless this POST of the success URL is filtered.
+
+    Filtering applies only when it is on, the method is POST, the route kind
+    is success, and there is no exit code. GET and HEAD stay success. Start,
+    fail, log, and an exit-code ping keep the kind the route already chose.
+    """
+    if (
+        kind == PingKind.SUCCESS
+        and exit_code is None
+        and method == "POST"
+        and monitor.keyword_filtering
+    ):
+        return classify_filtered_success(
+            failure_keywords=monitor.failure_keywords,
+            success_keywords=monitor.success_keywords,
+            start_keywords=monitor.start_keywords,
+            keyword_no_match=monitor.keyword_no_match,
+            stored_body=stored_body,
+        )
+    return kind
+
+
+async def _lock_project_by_ping_key(session: AsyncSession, ping_key: str) -> Project | None:
+    return await session.scalar(
+        select(Project).where(Project.ping_key == ping_key).with_for_update()
+    )
 
 
 async def _lock_by_token(session: AsyncSession, token: str) -> Monitor:

@@ -13,7 +13,12 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from alertify.db.models.delivery import Channel, Event, Notification, NotificationAttempt
-from alertify.db.models.enums import EventType, NotificationAttemptStatus, NotificationStatus
+from alertify.db.models.enums import (
+    AlertMode,
+    EventType,
+    NotificationAttemptStatus,
+    NotificationStatus,
+)
 from alertify.db.models.monitoring import Monitor
 from alertify.monitors.channels import channels_for_alert
 from alertify.notifications.errors import DeliveryError
@@ -29,11 +34,14 @@ _BACKOFF_CAP_SECONDS = 960
 async def enqueue_one(session: AsyncSession, now: datetime) -> Event | None:
     """Lock one unprocessed down or recovered event and insert its notifications.
 
-    The monitor's channel set is read now. A set that was never replaced
-    alerts every enabled channel in that workspace. After a replace, only a
-    stored channel that is still enabled gets a pending row. An event with
-    none is marked processed and returned. Returns None when nothing is
-    waiting. Does not select an event that already has notifications.
+    The monitor's resulting channel set is read now. No attached group and a
+    set that was never replaced alerts every enabled channel in that workspace.
+    Otherwise each distinct enabled channel stored on the monitor or currently
+    in an attached group is eligible. A down event inserts one pending row for
+    every eligible channel. A recovery event inserts a row only when that
+    channel's alert_mode is down_and_recovery. An event with none left is
+    marked processed and returned. Returns None when nothing is waiting. Does
+    not select an event that already has notifications.
     """
     moment = _require_aware(now)
     already_queued = (
@@ -57,6 +65,12 @@ async def enqueue_one(session: AsyncSession, now: datetime) -> Event | None:
     if event is None:
         return None
     channels = await channels_for_alert(session, event.workspace_id, event.monitor_id)
+    if event.type == EventType.MONITOR_RECOVERED.value:
+        channels = [
+            channel
+            for channel in channels
+            if channel.alert_mode == AlertMode.DOWN_AND_RECOVERY.value
+        ]
     if not channels:
         event.processed_at = moment
         await session.flush()
@@ -155,6 +169,7 @@ async def deliver_one(
         monitor_id=monitor.id,
         workspace_id=notification.workspace_id,
         body=_payload_body(event.payload),
+        description=_payload_description(event.payload),
     )
     try:
         await sender(message, channel)
@@ -268,12 +283,24 @@ def _payload_body(payload: object) -> str | None:
 
     The body is not logged.
     """
+    return _payload_string(payload, "body")
+
+
+def _payload_description(payload: object) -> str | None:
+    """The event's stored runbook. Missing and blank values are omitted.
+
+    The text is not logged.
+    """
+    return _payload_string(payload, "description")
+
+
+def _payload_string(payload: object, key: str) -> str | None:
     if not isinstance(payload, dict):
         return None
-    body = payload.get("body")
-    if not isinstance(body, str) or body == "":
+    value = payload.get(key)
+    if not isinstance(value, str) or value == "":
         return None
-    return body
+    return value
 
 
 def _truncate(message: str) -> str:

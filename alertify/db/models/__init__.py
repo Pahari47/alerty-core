@@ -3,10 +3,13 @@
 from alertify.db.models.delivery import Channel, Event, Notification, NotificationAttempt
 from alertify.db.models.plan import Plan
 from alertify.db.models.enums import (
+    AlertMode,
+    ApiKeyAccess,
     BadgeKind,
     ChannelType,
     CheckType,
     EventType,
+    KeywordNoMatch,
     MemberRole,
     MonitorStatus,
     NotificationAttemptStatus,
@@ -17,21 +20,37 @@ from alertify.db.models.enums import (
     ScheduleType,
 )
 from alertify.db.models.identity import ApiKey, User, Workspace, WorkspaceMember
-from alertify.db.models.monitoring import Badge, Incident, Monitor, MonitorChannel, Ping, Project
+from alertify.db.models.monitoring import (
+    Badge,
+    ChannelGroup,
+    ChannelGroupChannel,
+    Incident,
+    Monitor,
+    MonitorChannel,
+    MonitorChannelGroup,
+    Ping,
+    Project,
+)
 
 __all__ = [
+    "AlertMode",
     "ApiKey",
+    "ApiKeyAccess",
     "Badge",
     "BadgeKind",
     "Channel",
+    "ChannelGroup",
+    "ChannelGroupChannel",
     "ChannelType",
     "CheckType",
     "Event",
     "EventType",
     "Incident",
+    "KeywordNoMatch",
     "MemberRole",
     "Monitor",
     "MonitorChannel",
+    "MonitorChannelGroup",
     "MonitorStatus",
     "Notification",
     "NotificationAttempt",

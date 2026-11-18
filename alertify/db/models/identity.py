@@ -15,6 +15,7 @@ from alertify.db.base import (
     workspace_fk,
 )
 from alertify.db.models.enums import (
+    ApiKeyAccess,
     MemberRole,
     ReminderCadence,
     ReportCadence,
@@ -166,6 +167,7 @@ class ApiKey(Base):
         not_blank("name", "name_not_blank"),
         not_blank("key_prefix", "key_prefix_not_blank"),
         CheckConstraint("key_hash ~ '^[0-9a-f]{64}$'", name="key_hash_sha256"),
+        values_in("access", ApiKeyAccess, "access"),
     )
 
     id: Mapped[uuid.UUID] = uuid_pk()
@@ -187,6 +189,13 @@ class ApiKey(Base):
         nullable=False,
         unique=True,
         comment="SHA-256 hex digest of the raw key. The raw key is never stored.",
+    )
+    access: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default=ApiKeyAccess.WRITE.value,
+        server_default=sql_string(ApiKeyAccess.WRITE.value),
+        comment="read or write. Existing keys stay write.",
     )
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

@@ -22,3 +22,6 @@ croniter==7.0.0
 
 # Outbound channel HTTP. Email uses the stdlib SMTP client.
 httpx==0.28.1
+
+# Apprise runs inside the forwarder and the API test route.
+apprise==2.2.0

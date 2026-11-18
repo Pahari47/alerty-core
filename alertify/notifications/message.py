@@ -17,6 +17,16 @@ class ChannelMessage(Protocol):
     @property
     def text(self) -> str: ...
 
+    @property
+    def kind(self) -> str:
+        """``down``, ``recovered``, or ``test``."""
+        ...
+
+    @property
+    def dedup_key(self) -> str | None:
+        """Monitor id for an alert. ``None`` on a test send."""
+        ...
+
     def webhook_body(self) -> dict[str, str]: ...
 
 
@@ -32,14 +42,16 @@ class AlertMessage:
         monitor_id: uuid.UUID,
         workspace_id: uuid.UUID,
         body: str | None = None,
+        description: str | None = None,
     ) -> None:
         self.monitor_name = monitor_name
         self.event_type = event_type
         self.occurred_at = occurred_at
         self.monitor_id = monitor_id
         self.workspace_id = workspace_id
-        # Empty is the same as a missing body. The value is not logged.
+        # Empty is the same as a missing value. Neither text is logged.
         self.body = body if body else None
+        self.description = description if description else None
 
     @property
     def sentence(self) -> str:
@@ -54,12 +66,29 @@ class AlertMessage:
         return self.sentence
 
     @property
-    def text(self) -> str:
-        """Sentence plus the UTC time, for email, Slack, and Telegram.
+    def kind(self) -> str:
+        """``down`` or ``recovered``, from the event type."""
+        if self.event_type == EventType.MONITOR_DOWN.value:
+            return "down"
+        if self.event_type == EventType.MONITOR_RECOVERED.value:
+            return "recovered"
+        raise DeliveryError("Unsupported event type", retryable=False)
 
-        A stored body follows after a blank line. The body is not logged.
+    @property
+    def dedup_key(self) -> str:
+        """The monitor id, so a repeat trigger collapses on the same incident."""
+        return str(self.monitor_id)
+
+    @property
+    def text(self) -> str:
+        """Sentence plus the UTC time, for email, Slack, Telegram, Discord, ntfy, PagerDuty, Microsoft Teams, and Apprise.
+
+        A runbook line follows when a description was stored. A stored body
+        follows after a blank line. Neither value is logged.
         """
         line = f"{self.sentence} {self.occurred_stamp}"
+        if self.description is not None:
+            line = f"{line}\nRunbook: {self.description}"
         if self.body is None:
             return line
         return f"{line}\n\n{self.body}"
@@ -78,4 +107,6 @@ class AlertMessage:
         }
         if self.body is not None:
             payload["body"] = self.body
+        if self.description is not None:
+            payload["description"] = self.description
         return payload

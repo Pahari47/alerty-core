@@ -347,8 +347,9 @@ async def test_fail_clears_running_and_opens_one_incident(
     assert await _down_payloads(monitor_id) == [{"from_status": "new"}]
     incidents = await client.get(f"/v1/monitors/{monitor_id}/incidents")
     assert incidents.status_code == 200
-    assert len(incidents.json()) == 1
-    assert incidents.json()[0]["resolved_at"] is None
+    listed = incidents.json()["incidents"]
+    assert len(listed) == 1
+    assert listed[0]["resolved_at"] is None
 
 
 @pytest.mark.parametrize("make_up", [False, True])

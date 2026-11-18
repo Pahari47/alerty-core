@@ -21,9 +21,21 @@ from tests.conftest import _open_client
 
 UTC = timezone.utc
 _PASSWORD = "correct-horse"
-_KEYS = {"id", "name", "type", "config", "enabled", "created_at", "updated_at"}
+_KEYS = {
+    "id",
+    "name",
+    "type",
+    "config",
+    "enabled",
+    "alert_mode",
+    "created_at",
+    "updated_at",
+}
+_DOWN_AND_RECOVERY = "down_and_recovery"
+_DOWN_ONLY = "down_only"
 _INTERVAL = {"type": "interval", "every": 30, "unit": "minutes"}
 _SLACK_URL = "https://hooks.slack.com/services/T00/B00/secret"
+_DISCORD_URL = "https://discord.com/api/webhooks/111/secret-discord-token"
 _TOKEN = "123456:ABC"
 _WEBHOOK_URL = "https://ops.example.com/hooks/alertify"
 _SECRET = "top-secret"
@@ -66,7 +78,15 @@ async def _load(channel_id: uuid.UUID) -> dict[str, object] | None:
             "type": channel.type,
             "config": dict(channel.config),
             "enabled": channel.enabled,
+            "alert_mode": channel.alert_mode,
         }
+
+
+async def _updated_at(channel_id: uuid.UUID) -> datetime:
+    async with session_factory() as session:
+        channel = await session.get(Channel, channel_id)
+        assert channel is not None
+        return channel.updated_at
 
 
 async def _set_created_at(channel_id: uuid.UUID, when: datetime) -> None:
@@ -123,6 +143,12 @@ async def test_create_each_channel_type_and_reject_invalid_config(client: AsyncC
         {"name": "Email", "type": "email", "config": {"to": "not-an-email"}},
         {"name": "Slack", "type": "slack", "config": {"webhook_url": "http://hooks.slack.com/x"}},
         {"name": "Slack", "type": "slack", "config": {"webhook_url": "https://"}},
+        {
+            "name": "Discord",
+            "type": "discord",
+            "config": {"webhook_url": "http://discord.com/api/webhooks/1/secret"},
+        },
+        {"name": "Discord", "type": "discord", "config": {"webhook_url": "https://"}},
         {
             "name": "Telegram",
             "type": "telegram",
@@ -186,6 +212,13 @@ async def test_create_each_channel_type_and_reject_invalid_config(client: AsyncC
             True,
         ),
         (
+            "  Ops discord  ",
+            "discord",
+            {"webhook_url": f"  {_DISCORD_URL}  ", "note": "drop me"},
+            {"webhook_url": _DISCORD_URL},
+            True,
+        ),
+        (
             "Ops telegram",
             "telegram",
             {"bot_token": f"  {_TOKEN}  ", "chat_id": " 42 "},
@@ -220,11 +253,13 @@ async def test_create_each_channel_type_and_reject_invalid_config(client: AsyncC
         assert body["type"] == channel_type
         assert body["config"] == expected
         assert body["enabled"] is enabled
+        assert body["alert_mode"] == _DOWN_AND_RECOVERY
         created_ids.append(body["id"])
         stored = await _load(uuid.UUID(body["id"]))
         assert stored is not None
         assert stored["config"] == expected
         assert stored["enabled"] is enabled
+        assert stored["alert_mode"] == _DOWN_AND_RECOVERY
 
     for index, channel_id in enumerate(created_ids):
         await _set_created_at(
@@ -270,6 +305,7 @@ async def test_list_patch_and_delete(client: AsyncClient) -> None:
         "type": "email",
         "config": {"to": "bea@example.com"},
         "enabled": False,
+        "alert_mode": _DOWN_AND_RECOVERY,
     }
 
     deleted = await client.delete(path)
@@ -453,6 +489,20 @@ async def test_deliver_test_alert_sends_the_fixed_sentence(
         }
     ]
 
+    discord = _FakeTransport()
+    await deliver_test_alert(
+        _unsaved("discord", {"webhook_url": _DISCORD_URL}, enabled=False),
+        discord,
+    )
+    assert discord.requests == [
+        {
+            "method": "POST",
+            "url": _DISCORD_URL,
+            "json": {"content": _TEST_TEXT},
+            "headers": {},
+        }
+    ]
+
     telegram = _FakeTransport()
     await deliver_test_alert(
         _unsaved("telegram", {"bot_token": _TOKEN, "chat_id": "42"}),
@@ -476,3 +526,126 @@ async def test_deliver_test_alert_sends_the_fixed_sentence(
     )
     assert open_hook.requests[0]["headers"] == {}
     assert open_hook.requests[0]["json"] == {"event": "channel.test", "message": _TEST_TEXT}
+
+
+async def test_alert_mode_defaults_and_patch_rejects_invalid(client: AsyncClient) -> None:
+    await _signup(client, email="mode@example.com")
+    created = await client.post(
+        "/v1/channels",
+        json={"name": "Ops email", "type": "email", "config": {"to": "ada@example.com"}},
+    )
+    assert created.status_code == 201
+    body = created.json()
+    assert set(body) == _KEYS
+    assert body["alert_mode"] == _DOWN_AND_RECOVERY
+    channel_id = uuid.UUID(body["id"])
+    path = f"/v1/channels/{channel_id}"
+    before = await _count(Channel)
+
+    for payload in (
+        {"name": "Nope", "type": "email", "config": {"to": "ada@example.com"}, "alert_mode": None},
+        {"name": "Nope", "type": "email", "config": {"to": "ada@example.com"}, "alert_mode": "both"},
+        {"name": "Nope", "type": "email", "config": {"to": "ada@example.com"}, "alert_mode": ""},
+    ):
+        rejected = await client.post("/v1/channels", json=payload)
+        assert rejected.status_code == 422, payload
+    assert await _count(Channel) == before
+
+    explicit = await client.post(
+        "/v1/channels",
+        json={
+            "name": "Quiet",
+            "type": "slack",
+            "config": {"webhook_url": _SLACK_URL},
+            "alert_mode": _DOWN_ONLY,
+        },
+    )
+    assert explicit.status_code == 201
+    assert explicit.json()["alert_mode"] == _DOWN_ONLY
+    assert (await _load(uuid.UUID(explicit.json()["id"])))["alert_mode"] == _DOWN_ONLY
+
+    renamed = await client.patch(path, json={"name": "On call"})
+    assert renamed.status_code == 200
+    assert renamed.json()["alert_mode"] == _DOWN_AND_RECOVERY
+    assert renamed.json()["name"] == "On call"
+    stored_before = await _load(channel_id)
+    assert stored_before is not None
+    assert stored_before["alert_mode"] == _DOWN_AND_RECOVERY
+    updated_at = await _updated_at(channel_id)
+
+    for payload in ({"alert_mode": None}, {"alert_mode": "weekly"}, {"alert_mode": "DOWN_ONLY"}):
+        rejected = await client.patch(path, json=payload)
+        assert rejected.status_code == 422, payload
+        assert await _load(channel_id) == stored_before
+        assert await _updated_at(channel_id) == updated_at
+
+    changed = await client.patch(path, json={"alert_mode": _DOWN_ONLY})
+    assert changed.status_code == 200
+    assert changed.json()["alert_mode"] == _DOWN_ONLY
+    assert changed.json()["type"] == "email"
+    assert changed.json()["name"] == "On call"
+    assert (await _load(channel_id))["alert_mode"] == _DOWN_ONLY
+
+    stolen = await client.patch(
+        path,
+        json={"type": "slack", "alert_mode": _DOWN_AND_RECOVERY, "name": "Stolen"},
+    )
+    assert stolen.status_code == 400
+    assert stolen.json() == {"detail": "Channel type cannot be changed."}
+    assert await _load(channel_id) == {
+        "name": "On call",
+        "type": "email",
+        "config": {"to": "ada@example.com"},
+        "enabled": True,
+        "alert_mode": _DOWN_ONLY,
+    }
+
+    listed = await client.get("/v1/channels")
+    assert listed.status_code == 200
+    by_name = {row["name"]: row["alert_mode"] for row in listed.json()}
+    assert by_name == {"Quiet": _DOWN_ONLY, "On call": _DOWN_ONLY}
+
+    key = await client.post("/v1/api-keys", json={"name": "Reader", "access": "read"})
+    assert key.status_code == 201
+    headers = {"Authorization": f"Bearer {key.json()['key']}"}
+    async with _open_client() as bearer:
+        read_only = await bearer.get("/v1/channels", headers=headers)
+    assert read_only.status_code == 200
+    assert {row["name"]: row["alert_mode"] for row in read_only.json()} == by_name
+    assert "config" in read_only.json()[0]
+
+
+async def test_test_alert_ignores_down_only(client: AsyncClient) -> None:
+    await _signup(client, email="down-only-test@example.com")
+    created = await client.post(
+        "/v1/channels",
+        json={
+            "name": "Quiet slack",
+            "type": "slack",
+            "config": {"webhook_url": _SLACK_URL},
+            "alert_mode": _DOWN_ONLY,
+        },
+    )
+    assert created.status_code == 201
+    channel_id = uuid.UUID(created.json()["id"])
+    events_before = await _count(Event)
+    notes_before = await _count(Notification)
+    calls: list[uuid.UUID] = []
+
+    async def sender(channel: Channel) -> None:
+        calls.append(channel.id)
+        assert channel.alert_mode == _DOWN_ONLY
+        assert channel.enabled is True
+
+    app.dependency_overrides[get_test_sender] = lambda: sender
+    response = await client.post(f"/v1/channels/{channel_id}/test")
+    assert response.status_code == 204
+    assert response.content == b""
+    assert calls == [channel_id]
+    assert await _count(Event) == events_before
+    assert await _count(Notification) == notes_before
+    stored = await _load(channel_id)
+    assert stored is not None
+    assert stored["enabled"] is True
+    assert stored["alert_mode"] == _DOWN_ONLY
+    assert stored["config"] == {"webhook_url": _SLACK_URL}

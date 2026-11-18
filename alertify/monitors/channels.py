@@ -1,19 +1,27 @@
 """A monitor's channel set.
 
-Until the set is replaced, the monitor has no rows here and alerts every
-enabled channel in the workspace. Replacing stores the ids and marks the
-monitor customized, including when the list is empty. Disabled channels may
-be stored. This module flushes and does not commit.
+Until the set is replaced and no group is attached, the monitor has no rows
+here and alerts every enabled channel in the workspace. Replacing stores the
+ids and marks the monitor customized, including when the list is empty.
+Attaching a group also marks it customized and does not copy group members
+into this table. Disabled channels may be stored. This module flushes and
+does not commit.
 """
 
 import uuid
 from collections.abc import Sequence
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from alertify.db.models.delivery import Channel
-from alertify.db.models.monitoring import Monitor, MonitorChannel
+from alertify.db.models.monitoring import (
+    ChannelGroup,
+    ChannelGroupChannel,
+    Monitor,
+    MonitorChannel,
+    MonitorChannelGroup,
+)
 from alertify.monitors.errors import InvalidMonitor
 from alertify.monitors.service import get_monitor
 
@@ -67,27 +75,54 @@ async def channels_for_alert(
 ) -> list[Channel]:
     """Enabled channels that should receive this monitor's next alert.
 
-    Read when the notification rows are inserted. A set that was never
-    replaced is every enabled channel in the workspace, including one created
-    after the monitor. After a replace, only a stored channel that is still
-    enabled is returned. Ordered by channel created_at then id.
+    Read when the notification rows are inserted. No attached group and a set
+    that was never replaced is every enabled channel in the workspace,
+    including one created after the monitor. After a replace, or when any
+    group is attached, each distinct channel that is still enabled and is
+    either stored on the monitor or a current member of an attached group is
+    returned. An empty group adds nothing. A disabled channel is skipped.
+    Ordered by channel created_at then id.
     """
     monitor = await get_monitor(session, workspace_id, monitor_id)
-    if monitor.channels_customized:
-        statement = (
-            select(Channel)
-            .join(MonitorChannel, MonitorChannel.channel_id == Channel.id)
-            .where(
-                MonitorChannel.monitor_id == monitor.id,
-                MonitorChannel.workspace_id == workspace_id,
-                Channel.workspace_id == workspace_id,
-                Channel.enabled.is_(True),
-            )
+    attached = await session.scalar(
+        select(MonitorChannelGroup.id)
+        .where(
+            MonitorChannelGroup.monitor_id == monitor.id,
+            MonitorChannelGroup.workspace_id == workspace_id,
         )
-    else:
+        .limit(1)
+    )
+    if not monitor.channels_customized and attached is None:
         statement = select(Channel).where(
             Channel.workspace_id == workspace_id,
             Channel.enabled.is_(True),
+        )
+    else:
+        stored_ids = select(MonitorChannel.channel_id).where(
+            MonitorChannel.monitor_id == monitor.id,
+            MonitorChannel.workspace_id == workspace_id,
+        )
+        member_ids = (
+            select(ChannelGroupChannel.channel_id)
+            .join(
+                MonitorChannelGroup,
+                MonitorChannelGroup.group_id == ChannelGroupChannel.group_id,
+            )
+            .join(ChannelGroup, ChannelGroup.id == ChannelGroupChannel.group_id)
+            .where(
+                MonitorChannelGroup.monitor_id == monitor.id,
+                MonitorChannelGroup.workspace_id == workspace_id,
+                ChannelGroupChannel.workspace_id == workspace_id,
+                ChannelGroup.workspace_id == workspace_id,
+            )
+        )
+        statement = select(Channel).where(
+            Channel.workspace_id == workspace_id,
+            Channel.enabled.is_(True),
+            or_(
+                Channel.id.in_(stored_ids),
+                Channel.id.in_(member_ids),
+            ),
         )
     statement = statement.order_by(Channel.created_at, Channel.id)
     return list(await session.scalars(statement))

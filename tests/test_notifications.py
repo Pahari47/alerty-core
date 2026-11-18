@@ -15,10 +15,12 @@ from alertify.auth.service import signup
 from alertify.channels import delete_channel
 from alertify.config import settings
 from alertify.db.models.delivery import Channel, Event, Notification, NotificationAttempt
+from alertify.db.models.enums import PingKind
 from alertify.db.models.monitoring import Monitor
 from alertify.db.session import session_factory
-from alertify.monitors import create_monitor, replace_monitor_channels
+from alertify.monitors import create_monitor, replace_monitor_channels, update_monitor
 from alertify.monitors.status import mark_monitor_down, mark_paused, mark_resumed, mark_succeeded
+from alertify.pings import record_ping
 from alertify.notifications import DeliveryError, deliver_one, enqueue_one, send
 from alertify.notifications.message import AlertMessage
 from alertify.notifications.transport import HttpxSmtpTransport, error_from_httpx, raise_for_status
@@ -74,7 +76,12 @@ class FakeTransport:
             raise self.error
 
 
-def _message(event_type: str = "monitor.down", *, body: str | None = None) -> AlertMessage:
+def _message(
+    event_type: str = "monitor.down",
+    *,
+    body: str | None = None,
+    description: str | None = None,
+) -> AlertMessage:
     return AlertMessage(
         monitor_name="Nightly backup",
         event_type=event_type,
@@ -82,6 +89,7 @@ def _message(event_type: str = "monitor.down", *, body: str | None = None) -> Al
         monitor_id=_MONITOR_ID,
         workspace_id=_WORKSPACE_ID,
         body=body,
+        description=description,
     )
 
 
@@ -105,9 +113,13 @@ def test_message_text_includes_the_utc_time() -> None:
     down = _message("monitor.down")
     assert down.sentence == "Nightly backup is down."
     assert down.subject == "Nightly backup is down."
+    assert down.kind == "down"
+    assert down.dedup_key == str(_MONITOR_ID)
     assert down.text == _DOWN_TEXT
     recovered = _message("monitor.recovered")
     assert recovered.sentence == "Nightly backup has recovered."
+    assert recovered.kind == "recovered"
+    assert recovered.dedup_key == str(_MONITOR_ID)
     assert recovered.text == _RECOVERED_TEXT
     with pytest.raises(DeliveryError) as caught:
         _ = _message("monitor.paused").text
@@ -133,6 +145,31 @@ def test_message_appends_the_body_after_a_blank_line() -> None:
     recovered = _message("monitor.recovered", body="disk full")
     assert recovered.text == f"{_RECOVERED_TEXT}\n\ndisk full"
     assert "body" not in _message().webhook_body()
+    assert "description" not in _message().webhook_body()
+    assert "description" not in _message(description="").webhook_body()
+    assert _message(description="").text == _DOWN_TEXT
+
+
+_RUNBOOK = "Nightly backup of the client database"
+
+
+def test_message_adds_the_runbook_line_before_the_body() -> None:
+    down = _message(body="disk full", description=_RUNBOOK)
+    assert down.text == f"{_DOWN_TEXT}\nRunbook: {_RUNBOOK}\n\ndisk full"
+    webhook = down.webhook_body()
+    assert webhook["description"] == _RUNBOOK
+    assert webhook["body"] == "disk full"
+    assert webhook["event"] == "monitor.down"
+    recovered = _message("monitor.recovered", description=_RUNBOOK)
+    assert recovered.text == f"{_RECOVERED_TEXT}\nRunbook: {_RUNBOOK}"
+    assert "\n\n" not in recovered.text
+    recovered_hook = recovered.webhook_body()
+    assert recovered_hook["description"] == _RUNBOOK
+    assert "body" not in recovered_hook
+    plain = _message(body="disk full")
+    assert plain.text == f"{_DOWN_TEXT}\n\ndisk full"
+    assert "Runbook:" not in plain.text
+    assert "description" not in plain.webhook_body()
 
 
 async def test_email_builds_the_message(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -279,6 +316,22 @@ async def test_webhook_posts_json_and_bearer_only_with_a_secret() -> None:
         ("email", {"to": "not-an-email"}),
         ("slack", {}),
         ("slack", {"webhook_url": "http://hooks.slack.com/services/T/B/x"}),
+        ("discord", {}),
+        ("discord", {"webhook_url": "http://discord.com/api/webhooks/1/secret"}),
+        ("ntfy", {}),
+        ("ntfy", {"server_url": "https://ntfy.sh/backups", "topic": "backups"}),
+        ("ntfy", {"server_url": "https://ntfy.sh", "topic": "bad topic"}),
+        ("ntfy", {"server_url": "https://ntfy.sh", "topic": "backups", "token": "bad token"}),
+        ("pagerduty", {}),
+        ("pagerduty", {"integration_key": ""}),
+        ("pagerduty", {"integration_key": "bad key"}),
+        ("pagerduty", {"integration_key": "x" * 65}),
+        ("msteams", {}),
+        ("msteams", {"webhook_url": "http://outlook.office.com/webhook/secret"}),
+        ("apprise", {}),
+        ("apprise", {"url": ""}),
+        ("apprise", {"url": "   "}),
+        ("apprise", {"url": 12}),
         ("telegram", {"bot_token": _TELEGRAM_TOKEN}),
         ("telegram", {"bot_token": "", "chat_id": "42"}),
         ("telegram", {"bot_token": _TELEGRAM_TOKEN, "chat_id": 42}),
@@ -1118,3 +1171,213 @@ async def test_removed_channel_is_skipped() -> None:
         monitor = await session.get(Monitor, prepared["monitor_id"])
         assert monitor is not None
         assert monitor.channels_customized is True
+
+
+def _alert_channels(workspace_id: uuid.UUID) -> list[Channel]:
+    return [
+        Channel(
+            workspace_id=workspace_id,
+            name="Mail",
+            type="email",
+            config={"to": "ada@example.com"},
+            enabled=True,
+        ),
+        Channel(
+            workspace_id=workspace_id,
+            name="Slack",
+            type="slack",
+            config=_slack_config(),
+            enabled=True,
+        ),
+        Channel(
+            workspace_id=workspace_id,
+            name="Telegram",
+            type="telegram",
+            config={"bot_token": _TELEGRAM_TOKEN, "chat_id": "42"},
+            enabled=True,
+        ),
+        Channel(
+            workspace_id=workspace_id,
+            name="Hook",
+            type="webhook",
+            config=_webhook_config(),
+            enabled=True,
+        ),
+    ]
+
+
+async def _deliver_channels(now: datetime, transport: FakeTransport) -> list[AlertMessage]:
+    """Enqueue the one waiting event and send it through every pending channel."""
+    async with session_factory() as session:
+        event = await enqueue_one(session, now)
+        assert event is not None
+        await session.commit()
+    sent: list[AlertMessage] = []
+
+    async def sender(message: AlertMessage, channel: Channel) -> None:
+        sent.append(message)
+        await send(message, channel, transport)
+
+    for _ in range(4):
+        async with session_factory() as session:
+            note = await deliver_one(session, now, sender=sender)
+            assert note is not None
+            await session.commit()
+    async with session_factory() as session:
+        assert await deliver_one(session, now, sender=sender) is None
+        await session.rollback()
+    return sent
+
+
+def _channel_texts(transport: FakeTransport) -> tuple[str, str, str, dict[str, Any]]:
+    assert len(transport.emails) == 1
+    mail = transport.emails[0]["body"]
+    assert isinstance(mail, str)
+    slack = next(item for item in transport.requests if item["url"] == _SLACK_URL)
+    telegram = next(item for item in transport.requests if "api.telegram.org" in item["url"])
+    hook = next(item for item in transport.requests if item["url"] == _WEBHOOK_URL)
+    assert slack["json"]["text"] == mail
+    assert telegram["json"]["text"] == mail
+    return mail, slack["json"]["text"], telegram["json"]["text"], hook["json"]
+
+
+async def test_description_alert_text_follows_the_stored_runbook(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(settings, "smtp_host", "smtp.example.com")
+    monkeypatch.setattr(settings, "smtp_port", 2525)
+    monkeypatch.setattr(settings, "smtp_username", "mailer")
+    monkeypatch.setattr(settings, "smtp_password", "smtp-secret")
+    monkeypatch.setattr(settings, "smtp_from", "alerts@example.com")
+    monkeypatch.setattr(settings, "smtp_starttls", True)
+
+    with caplog.at_level(logging.DEBUG):
+        async with session_factory() as session:
+            plain_account = await signup(session, "Ada", "plain-alert@example.com", _PASSWORD)
+            plain = await create_monitor(
+                session,
+                plain_account.workspace.id,
+                name="Nightly backup",
+                grace_period_seconds=300,
+                project_id=None,
+                tags=[],
+                schedule=_INTERVAL,
+                now=_NOW,
+            )
+            session.add_all(_alert_channels(plain_account.workspace.id))
+            await mark_monitor_down(session, plain, _NOW)
+            await session.commit()
+        plain_transport = FakeTransport()
+        plain_sent = await _deliver_channels(_NOW, plain_transport)
+        plain_mail, _, _, plain_hook = _channel_texts(plain_transport)
+        assert plain_sent[0].text == (
+            f"Nightly backup is down. {plain_sent[0].occurred_stamp}"
+        )
+        assert "\n" not in plain_mail
+        assert "Runbook:" not in plain_mail
+        assert plain_hook == plain_sent[0].webhook_body()
+        assert "description" not in plain_hook
+        assert "body" not in plain_hook
+
+        async with session_factory() as session:
+            created = await signup(session, "Ada", "runbook-alert@example.com", _PASSWORD)
+            monitor = await create_monitor(
+                session,
+                created.workspace.id,
+                name="Nightly backup",
+                grace_period_seconds=300,
+                project_id=None,
+                tags=[],
+                schedule=_INTERVAL,
+                now=_NOW,
+                description=_RUNBOOK,
+            )
+            monitor_id = monitor.id
+            workspace_id = created.workspace.id
+            token = monitor.ping_token
+            session.add_all(_alert_channels(workspace_id))
+            await mark_monitor_down(session, monitor, _NOW)
+            await session.commit()
+
+        down_transport = FakeTransport()
+        down_sent = await _deliver_channels(_NOW, down_transport)
+        down_mail, _, _, down_hook = _channel_texts(down_transport)
+        assert down_mail == (
+            f"Nightly backup is down. {down_sent[0].occurred_stamp}\nRunbook: {_RUNBOOK}"
+        )
+        assert "\n\n" not in down_mail
+        assert down_hook["description"] == _RUNBOOK
+        assert "body" not in down_hook
+        assert down_hook["event"] == "monitor.down"
+
+        async with session_factory() as session:
+            await record_ping(session, token, PingKind.SUCCESS, _LATER)
+            await session.commit()
+        recovered_transport = FakeTransport()
+        recovered_sent = await _deliver_channels(_LATER, recovered_transport)
+        recovered_mail, _, _, recovered_hook = _channel_texts(recovered_transport)
+        assert recovered_mail == (
+            f"Nightly backup has recovered. {recovered_sent[0].occurred_stamp}\n"
+            f"Runbook: {_RUNBOOK}"
+        )
+        assert "\n\n" not in recovered_mail
+        assert recovered_hook["description"] == _RUNBOOK
+        assert "body" not in recovered_hook
+        assert recovered_hook["event"] == "monitor.recovered"
+
+        with_body_at = _LATER + timedelta(minutes=30)
+        async with session_factory() as session:
+            await record_ping(session, token, PingKind.FAIL, with_body_at, body="disk full")
+            await session.commit()
+        body_transport = FakeTransport()
+        body_sent = await _deliver_channels(with_body_at, body_transport)
+        body_mail, _, _, body_hook = _channel_texts(body_transport)
+        assert body_mail == (
+            f"Nightly backup is down. {body_sent[0].occurred_stamp}\n"
+            f"Runbook: {_RUNBOOK}\n"
+            "\n"
+            "disk full"
+        )
+        assert body_hook["description"] == _RUNBOOK
+        assert body_hook["body"] == "disk full"
+
+        cleared_at = _LATER + timedelta(hours=1)
+        async with session_factory() as session:
+            await record_ping(session, token, PingKind.SUCCESS, cleared_at, body="cleared")
+            await session.commit()
+        await _deliver_channels(cleared_at, FakeTransport())
+        again_at = cleared_at + timedelta(minutes=5)
+        async with session_factory() as session:
+            await update_monitor(
+                session,
+                workspace_id,
+                monitor_id,
+                now=again_at,
+                description="   ",
+            )
+            await record_ping(session, token, PingKind.FAIL, again_at, body="disk full")
+            await session.commit()
+        later_transport = FakeTransport()
+        later_sent = await _deliver_channels(again_at, later_transport)
+        later_mail, _, _, later_hook = _channel_texts(later_transport)
+        assert later_mail == (
+            f"Nightly backup is down. {later_sent[0].occurred_stamp}\n\ndisk full"
+        )
+        assert "Runbook:" not in later_mail
+        assert "description" not in later_hook
+        assert later_hook["body"] == "disk full"
+
+        async with session_factory() as session:
+            rows = (
+                await session.scalars(
+                    select(Event)
+                    .where(Event.monitor_id == monitor_id, Event.type == "monitor.down")
+                    .order_by(Event.created_at, Event.id)
+                )
+            ).all()
+        assert [row.payload.get("description") for row in rows] == [_RUNBOOK, _RUNBOOK, None]
+        assert "description" not in rows[2].payload
+        assert rows[2].payload["body"] == "disk full"
+
+    assert _RUNBOOK not in caplog.text

@@ -10,6 +10,11 @@ class MemberRole(StrEnum):
     MEMBER = "member"
 
 
+class ApiKeyAccess(StrEnum):
+    READ = "read"
+    WRITE = "write"
+
+
 class ReportCadence(StrEnum):
     OFF = "off"
     WEEKLY = "weekly"
@@ -49,6 +54,12 @@ class PingKind(StrEnum):
     START = "start"
     FAIL = "fail"
     LOG = "log"
+    IGNORED = "ignored"
+
+
+class KeywordNoMatch(StrEnum):
+    FAILURE = "failure"
+    IGNORE = "ignore"
 
 
 class ChannelType(StrEnum):
@@ -56,6 +67,16 @@ class ChannelType(StrEnum):
     SLACK = "slack"
     TELEGRAM = "telegram"
     WEBHOOK = "webhook"
+    DISCORD = "discord"
+    NTFY = "ntfy"
+    PAGERDUTY = "pagerduty"
+    MSTEAMS = "msteams"
+    APPRISE = "apprise"
+
+
+class AlertMode(StrEnum):
+    DOWN_AND_RECOVERY = "down_and_recovery"
+    DOWN_ONLY = "down_only"
 
 
 class EventType(StrEnum):
