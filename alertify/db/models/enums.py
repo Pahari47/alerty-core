@@ -71,6 +71,7 @@ class ChannelType(StrEnum):
     NTFY = "ntfy"
     PAGERDUTY = "pagerduty"
     MSTEAMS = "msteams"
+    APPRISE = "apprise"
 
 
 class AlertMode(StrEnum):

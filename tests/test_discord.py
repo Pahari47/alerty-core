@@ -305,7 +305,7 @@ async def test_free_plan_includes_discord_after_upgrade() -> None:
         stored = [(plan.code, list(plan.allowed_channels)) for plan in plans]
     assert stored
     free = [channels for code, channels in stored if code == "free"]
-    assert free == [["email", "slack", "telegram", "webhook", "discord", "ntfy", "pagerduty", "msteams"]]
+    assert free == [["email", "slack", "telegram", "webhook", "discord", "ntfy", "pagerduty", "msteams", "apprise"]]
     for code, channels in stored:
         if code != "free":
             assert "discord" not in channels

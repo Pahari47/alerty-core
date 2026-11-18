@@ -15,6 +15,7 @@ from alertify.channels.errors import ChannelNotFound, InvalidChannel
 from alertify.db.models.delivery import Channel
 from alertify.db.models.enums import AlertMode, ChannelType
 from alertify.notifications.channels import (
+    apprise,
     discord,
     email,
     msteams,
@@ -49,6 +50,7 @@ _CONFIG = {
     ChannelType.NTFY.value: ntfy.stored_config,
     ChannelType.PAGERDUTY.value: pagerduty.stored_config,
     ChannelType.MSTEAMS.value: msteams.stored_config,
+    ChannelType.APPRISE.value: apprise.stored_config,
 }
 
 _SENDERS = {
@@ -60,6 +62,7 @@ _SENDERS = {
     ChannelType.NTFY.value: ntfy.send,
     ChannelType.PAGERDUTY.value: pagerduty.send,
     ChannelType.MSTEAMS.value: msteams.send,
+    ChannelType.APPRISE.value: apprise.send,
 }
 
 

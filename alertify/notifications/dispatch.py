@@ -3,6 +3,7 @@
 from alertify.db.models.delivery import Channel
 from alertify.db.models.enums import ChannelType
 from alertify.notifications.channels import (
+    apprise,
     discord,
     email,
     msteams,
@@ -25,6 +26,7 @@ _SENDERS = {
     ChannelType.NTFY.value: ntfy.send,
     ChannelType.PAGERDUTY.value: pagerduty.send,
     ChannelType.MSTEAMS.value: msteams.send,
+    ChannelType.APPRISE.value: apprise.send,
 }
 
 
