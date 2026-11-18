@@ -18,6 +18,7 @@ from alertify.badges import MonitorBadgeLink
 from alertify.config import settings
 from alertify.db.models.enums import ScheduleType
 from alertify.db.models.monitoring import Incident, Monitor, Ping
+from alertify.incidents import IncidentHistory, MonthDowntime
 from alertify.monitors.slug import is_legal_slug
 from services.api.badge_drawing import badge_url_for
 
@@ -239,6 +240,19 @@ class IncidentResponse(BaseModel):
     resolved_at: datetime | None
 
 
+class MonthSummaryResponse(BaseModel):
+    starts_at: datetime
+    incident_count: int
+    downtime_seconds: int
+    uptime_percent: float
+
+
+class IncidentsResponse(BaseModel):
+    current_month: MonthSummaryResponse
+    previous_month: MonthSummaryResponse
+    incidents: list[IncidentResponse]
+
+
 def to_ping_response(ping: Ping) -> PingResponse:
     return PingResponse(
         id=ping.id,
@@ -255,6 +269,23 @@ def to_incident_response(incident: Incident) -> IncidentResponse:
         id=incident.id,
         started_at=incident.started_at,
         resolved_at=incident.resolved_at,
+    )
+
+
+def to_month_summary(month: MonthDowntime) -> MonthSummaryResponse:
+    return MonthSummaryResponse(
+        starts_at=month.starts_at,
+        incident_count=month.incident_count,
+        downtime_seconds=month.downtime_seconds,
+        uptime_percent=month.uptime_percent,
+    )
+
+
+def to_incidents_response(history: IncidentHistory) -> IncidentsResponse:
+    return IncidentsResponse(
+        current_month=to_month_summary(history.current_month),
+        previous_month=to_month_summary(history.previous_month),
+        incidents=[to_incident_response(incident) for incident in history.incidents],
     )
 
 

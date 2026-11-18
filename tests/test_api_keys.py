@@ -168,7 +168,9 @@ async def test_bearer_key_can_call_workspace_routes(client: AsyncClient) -> None
         assert pings.status_code == 200
         assert incidents.status_code == 200
         assert isinstance(pings.json(), list)
-        assert isinstance(incidents.json(), list)
+        payload = incidents.json()
+        assert isinstance(payload, dict)
+        assert isinstance(payload["incidents"], list)
 
         channel = await bearer.post(
             "/v1/channels",

@@ -34,13 +34,13 @@ from alertify.plans import PlanLimit
 from alertify.projects import ping_keys_for_projects
 from services.api.deps import get_session, get_workspace_context, require_write
 from services.api.monitor_schemas import (
-    IncidentResponse,
+    IncidentsResponse,
     MonitorChannelsRequest,
     MonitorCreateRequest,
     MonitorResponse,
     MonitorUpdateRequest,
     PingResponse,
-    to_incident_response,
+    to_incidents_response,
     to_monitor_response,
     to_ping_response,
 )
@@ -144,17 +144,18 @@ async def list_pings_route(
     return [to_ping_response(ping) for ping in pings]
 
 
-@router.get("/{monitor_id}/incidents", response_model=list[IncidentResponse])
+@router.get("/{monitor_id}/incidents", response_model=IncidentsResponse)
 async def list_incidents_route(
     monitor_id: UUID,
     context: AuthContext = Depends(get_workspace_context),
     session: AsyncSession = Depends(get_session),
-) -> list[IncidentResponse]:
+) -> IncidentsResponse:
+    now = datetime.now(timezone.utc)
     try:
-        incidents = await list_incidents(session, context.workspace.id, monitor_id)
+        history = await list_incidents(session, context.workspace.id, monitor_id, now)
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
-    return [to_incident_response(incident) for incident in incidents]
+    return to_incidents_response(history)
 
 
 @router.get("/{monitor_id}", response_model=MonitorResponse)

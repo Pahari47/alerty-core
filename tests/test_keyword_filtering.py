@@ -139,8 +139,10 @@ async def _incidents(client: AsyncClient, monitor_id: object) -> list[dict[str, 
     response = await client.get(f"/v1/monitors/{monitor_id}/incidents")
     assert response.status_code == 200
     body = response.json()
-    assert isinstance(body, list)
-    return body
+    assert isinstance(body, dict)
+    incidents = body["incidents"]
+    assert isinstance(incidents, list)
+    return incidents
 
 
 async def _event_types(monitor_id: uuid.UUID) -> list[str]:

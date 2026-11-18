@@ -254,9 +254,16 @@ async def test_read_only_key_lists_monitors_and_incidents_without_ping_url(
         )
         assert incidents.status_code == 200
         body = incidents.json()
-        assert len(body) == 1
-        assert set(body[0]) == {"id", "started_at", "resolved_at"}
-        assert body[0]["resolved_at"] is None
+        assert set(body) == {"current_month", "previous_month", "incidents"}
+        assert len(body["incidents"]) == 1
+        assert set(body["incidents"][0]) == {"id", "started_at", "resolved_at"}
+        assert body["incidents"][0]["resolved_at"] is None
+        assert set(body["current_month"]) == {
+            "starts_at",
+            "incident_count",
+            "downtime_seconds",
+            "uptime_percent",
+        }
         _assert_no_ping(incidents.text, ping_token, ping_url, slug_ping_url, ping_key)
 
         after = await bearer.get(f"/v1/monitors/{slugged_body['id']}", headers=headers)
