@@ -26,7 +26,7 @@ from services.api.channel_schemas import (
     ChannelUpdateRequest,
     to_channel_response,
 )
-from services.api.deps import get_session, get_workspace_context
+from services.api.deps import get_session, get_workspace_context, require_write
 
 router = APIRouter(prefix="/v1/channels", tags=["channels"])
 
@@ -41,7 +41,7 @@ def get_test_sender() -> ChannelSender:
 @router.post("", status_code=201, response_model=ChannelResponse)
 async def create_channel_route(
     body: ChannelCreateRequest,
-    context: AuthContext = Depends(get_workspace_context),
+    context: AuthContext = Depends(require_write),
     session: AsyncSession = Depends(get_session),
 ) -> ChannelResponse:
     try:
@@ -71,7 +71,7 @@ async def list_channels_route(
 @router.post("/{channel_id}/test", status_code=204)
 async def test_channel_route(
     channel_id: UUID,
-    context: AuthContext = Depends(get_workspace_context),
+    context: AuthContext = Depends(require_write),
     session: AsyncSession = Depends(get_session),
     sender: ChannelSender = Depends(get_test_sender),
 ) -> Response:
@@ -90,7 +90,7 @@ async def test_channel_route(
 async def update_channel_route(
     channel_id: UUID,
     body: ChannelUpdateRequest,
-    context: AuthContext = Depends(get_workspace_context),
+    context: AuthContext = Depends(require_write),
     session: AsyncSession = Depends(get_session),
 ) -> ChannelResponse:
     try:
@@ -109,7 +109,7 @@ async def update_channel_route(
 @router.delete("/{channel_id}", status_code=204)
 async def delete_channel_route(
     channel_id: UUID,
-    context: AuthContext = Depends(get_workspace_context),
+    context: AuthContext = Depends(require_write),
     session: AsyncSession = Depends(get_session),
 ) -> Response:
     try:

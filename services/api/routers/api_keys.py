@@ -23,7 +23,7 @@ from services.api.api_key_schemas import (
     to_api_key_response,
     to_created_api_key_response,
 )
-from services.api.deps import get_session, get_workspace_context
+from services.api.deps import get_session, require_write
 
 router = APIRouter(prefix="/v1/api-keys", tags=["api-keys"])
 
@@ -33,7 +33,7 @@ _DOMAIN_ERRORS = (InvalidApiKey, ApiKeyNotFound, ApiKeyAlreadyRevoked)
 @router.post("", status_code=201, response_model=ApiKeyCreatedResponse)
 async def create_api_key_route(
     body: ApiKeyNameRequest,
-    context: AuthContext = Depends(get_workspace_context),
+    context: AuthContext = Depends(require_write),
     session: AsyncSession = Depends(get_session),
 ) -> ApiKeyCreatedResponse:
     try:
@@ -42,6 +42,7 @@ async def create_api_key_route(
             context.workspace.id,
             context.user.id,
             body.name,
+            access=body.access,
         )
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
@@ -51,7 +52,7 @@ async def create_api_key_route(
 
 @router.get("", response_model=list[ApiKeyResponse])
 async def list_api_keys_route(
-    context: AuthContext = Depends(get_workspace_context),
+    context: AuthContext = Depends(require_write),
     session: AsyncSession = Depends(get_session),
 ) -> list[ApiKeyResponse]:
     rows = await list_api_keys(session, context.workspace.id)
@@ -61,7 +62,7 @@ async def list_api_keys_route(
 @router.post("/{key_id}/revoke", response_model=ApiKeyResponse)
 async def revoke_api_key_route(
     key_id: UUID,
-    context: AuthContext = Depends(get_workspace_context),
+    context: AuthContext = Depends(require_write),
     session: AsyncSession = Depends(get_session),
 ) -> ApiKeyResponse:
     try:

@@ -19,7 +19,7 @@ from alertify.api_keys.errors import (
     InvalidApiKey,
 )
 from alertify.auth.service import AuthContext, _context
-from alertify.db.models.enums import MemberRole
+from alertify.db.models.enums import ApiKeyAccess, MemberRole
 from alertify.db.models.identity import ApiKey, User, Workspace, WorkspaceMember
 
 _NAME_MAX = 200
@@ -38,9 +38,11 @@ async def create_api_key(
     workspace_id: uuid.UUID,
     created_by_user_id: uuid.UUID,
     name: str,
+    access: str = ApiKeyAccess.WRITE.value,
 ) -> CreatedApiKey:
     """Insert a key and return the row plus the raw secret.
 
+    ``access`` is ``read`` or ``write``. The default is write.
     ``last_used_at`` and ``revoked_at`` stay null. The raw secret is not stored.
     """
     raw_key = "afy_" + secrets.token_urlsafe(32)
@@ -48,6 +50,7 @@ async def create_api_key(
         workspace_id=workspace_id,
         created_by_user_id=created_by_user_id,
         name=_require_name(name),
+        access=_require_access(access),
         key_prefix=raw_key[:_PREFIX_LENGTH],
         key_hash=_key_hash(raw_key),
     )
@@ -124,7 +127,7 @@ async def authenticate_api_key(
     if acted is None:
         return None
     user, role = acted
-    context = await _context(session, user, workspace, role)
+    context = await _context(session, user, workspace, role, access=api_key.access)
     if context is None:
         return None
     api_key.last_used_at = now
@@ -196,6 +199,12 @@ async def _preferred_member(
 
 def _key_hash(raw_key: str) -> str:
     return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+
+
+def _require_access(access: object) -> str:
+    if access in {ApiKeyAccess.READ.value, ApiKeyAccess.WRITE.value}:
+        return str(access)
+    raise InvalidApiKey("Access must be read or write.")
 
 
 def _require_name(name: object) -> str:

@@ -10,6 +10,11 @@ class MemberRole(StrEnum):
     MEMBER = "member"
 
 
+class ApiKeyAccess(StrEnum):
+    READ = "read"
+    WRITE = "write"
+
+
 class ReportCadence(StrEnum):
     OFF = "off"
     WEEKLY = "weekly"

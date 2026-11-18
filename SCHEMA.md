@@ -90,6 +90,7 @@ erDiagram
         string name
         string key_prefix
         string key_hash UK
+        string access
         timestamptz last_used_at "nullable"
         timestamptz revoked_at "nullable"
         timestamptz created_at

@@ -12,7 +12,10 @@ from alertify.auth.google import GoogleClaims, verify_google_id_token
 from alertify.auth.service import AuthContext, load_user_context
 from alertify.auth.tokens import read_user_id
 from alertify.config import settings
+from alertify.db.models.enums import ApiKeyAccess
 from alertify.db.session import session_factory
+
+_READ_ONLY_DETAIL = "This API key is read-only."
 
 GoogleVerifier = Callable[[str, str], GoogleClaims]
 
@@ -48,6 +51,7 @@ async def get_workspace_context(
     A present Authorization header must be a bearer key. The session cookie is
     ignored in that case. With no Authorization header, the cookie is used.
     A successful bearer check commits last_used_at before the route runs.
+    A session cookie is a write caller. A key carries its own access.
     """
     if authorization is not None:
         context = await authenticate_api_key(
@@ -60,6 +64,13 @@ async def get_workspace_context(
         await session.commit()
         return context
     return await _context_from_cookie(session, session_token)
+
+
+def require_write(context: AuthContext = Depends(get_workspace_context)) -> AuthContext:
+    """Session and write keys pass. A read-only key is 403 and changes nothing."""
+    if context.access != ApiKeyAccess.WRITE.value:
+        raise HTTPException(status_code=403, detail=_READ_ONLY_DETAIL)
+    return context
 
 
 async def _context_from_cookie(

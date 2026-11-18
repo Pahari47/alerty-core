@@ -32,7 +32,7 @@ from alertify.monitors import (
 from alertify.pings import list_pings
 from alertify.plans import PlanLimit
 from alertify.projects import ping_keys_for_projects
-from services.api.deps import get_session, get_workspace_context
+from services.api.deps import get_session, get_workspace_context, require_write
 from services.api.monitor_schemas import (
     IncidentResponse,
     MonitorChannelsRequest,
@@ -60,7 +60,7 @@ _DOMAIN_ERRORS = (
 @router.post("", status_code=201, response_model=MonitorResponse)
 async def create_monitor_route(
     body: MonitorCreateRequest,
-    context: AuthContext = Depends(get_workspace_context),
+    context: AuthContext = Depends(require_write),
     session: AsyncSession = Depends(get_session),
 ) -> MonitorResponse:
     now = datetime.now(timezone.utc)
@@ -80,7 +80,13 @@ async def create_monitor_route(
         )
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
-    response = await _monitor_response(session, context.workspace.id, monitor, now)
+    response = await _monitor_response(
+        session,
+        context.workspace.id,
+        monitor,
+        now,
+        reveal_secrets=True,
+    )
     await session.commit()
     return response
 
@@ -113,6 +119,7 @@ async def list_monitors_route(
             links[monitor.id],
             running[monitor.id],
             keys.get(monitor.project_id) if monitor.project_id is not None else None,
+            reveal_secrets=context.is_write,
         )
         for monitor in monitors
     ]
@@ -156,14 +163,20 @@ async def get_monitor_route(
         monitor = await get_monitor(session, context.workspace.id, monitor_id)
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
-    return await _monitor_response(session, context.workspace.id, monitor, now)
+    return await _monitor_response(
+        session,
+        context.workspace.id,
+        monitor,
+        now,
+        reveal_secrets=context.is_write,
+    )
 
 
 @router.patch("/{monitor_id}", response_model=MonitorResponse)
 async def update_monitor_route(
     monitor_id: UUID,
     body: MonitorUpdateRequest,
-    context: AuthContext = Depends(get_workspace_context),
+    context: AuthContext = Depends(require_write),
     session: AsyncSession = Depends(get_session),
 ) -> MonitorResponse:
     now = datetime.now(timezone.utc)
@@ -177,7 +190,13 @@ async def update_monitor_route(
         )
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
-    response = await _monitor_response(session, context.workspace.id, monitor, now)
+    response = await _monitor_response(
+        session,
+        context.workspace.id,
+        monitor,
+        now,
+        reveal_secrets=True,
+    )
     await session.commit()
     return response
 
@@ -185,7 +204,7 @@ async def update_monitor_route(
 @router.delete("/{monitor_id}", status_code=204)
 async def delete_monitor_route(
     monitor_id: UUID,
-    context: AuthContext = Depends(get_workspace_context),
+    context: AuthContext = Depends(require_write),
     session: AsyncSession = Depends(get_session),
 ) -> Response:
     try:
@@ -199,7 +218,7 @@ async def delete_monitor_route(
 @router.post("/{monitor_id}/pause", response_model=MonitorResponse)
 async def pause_monitor_route(
     monitor_id: UUID,
-    context: AuthContext = Depends(get_workspace_context),
+    context: AuthContext = Depends(require_write),
     session: AsyncSession = Depends(get_session),
 ) -> MonitorResponse:
     now = datetime.now(timezone.utc)
@@ -212,7 +231,13 @@ async def pause_monitor_route(
         )
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
-    response = await _monitor_response(session, context.workspace.id, monitor, now)
+    response = await _monitor_response(
+        session,
+        context.workspace.id,
+        monitor,
+        now,
+        reveal_secrets=True,
+    )
     await session.commit()
     return response
 
@@ -220,7 +245,7 @@ async def pause_monitor_route(
 @router.post("/{monitor_id}/resume", response_model=MonitorResponse)
 async def resume_monitor_route(
     monitor_id: UUID,
-    context: AuthContext = Depends(get_workspace_context),
+    context: AuthContext = Depends(require_write),
     session: AsyncSession = Depends(get_session),
 ) -> MonitorResponse:
     now = datetime.now(timezone.utc)
@@ -233,7 +258,13 @@ async def resume_monitor_route(
         )
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
-    response = await _monitor_response(session, context.workspace.id, monitor, now)
+    response = await _monitor_response(
+        session,
+        context.workspace.id,
+        monitor,
+        now,
+        reveal_secrets=True,
+    )
     await session.commit()
     return response
 
@@ -242,7 +273,7 @@ async def resume_monitor_route(
 async def replace_monitor_channels_route(
     monitor_id: UUID,
     body: MonitorChannelsRequest,
-    context: AuthContext = Depends(get_workspace_context),
+    context: AuthContext = Depends(require_write),
     session: AsyncSession = Depends(get_session),
 ) -> MonitorResponse:
     try:
@@ -253,7 +284,13 @@ async def replace_monitor_channels_route(
             body.channel_ids,
         )
         now = datetime.now(timezone.utc)
-        response = await _monitor_response(session, context.workspace.id, monitor, now)
+        response = await _monitor_response(
+            session,
+            context.workspace.id,
+            monitor,
+            now,
+            reveal_secrets=True,
+        )
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
     await session.commit()
@@ -265,6 +302,8 @@ async def _monitor_response(
     workspace_id: UUID,
     monitor: Monitor,
     now: datetime,
+    *,
+    reveal_secrets: bool,
 ) -> MonitorResponse:
     channel_ids = await list_monitor_channel_ids(session, workspace_id, monitor.id)
     links = await links_for_monitors(session, [monitor])
@@ -277,6 +316,7 @@ async def _monitor_response(
         links[monitor.id],
         running[monitor.id],
         ping_key,
+        reveal_secrets=reveal_secrets,
     )
 
 

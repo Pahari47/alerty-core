@@ -4,7 +4,14 @@ import uuid
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+)
+from pydantic.json_schema import SkipJsonSchema
 
 from alertify.badges import MonitorBadgeLink
 from alertify.config import settings
@@ -16,6 +23,7 @@ from services.api.badge_drawing import badge_url_for
 _SECONDS_PER_HOUR = 3600
 _SECONDS_PER_MINUTE = 60
 _DESCRIPTION_MAX = 2000
+_READ_ONLY_OMIT = ("ping_token", "ping_url", "slug_ping_url")
 
 
 def _clean_slug(value: str | None) -> str | None:
@@ -134,6 +142,16 @@ class MonitorResponse(BaseModel):
     badge_token: str
     badge_url: str
     tag_badges: list[TagBadgeResponse]
+    reveal_secrets: SkipJsonSchema[bool] = Field(default=True, exclude=True)
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """A read-only caller does not receive ping URLs. Other nulls stay."""
+        data = handler(self)
+        if not self.reveal_secrets:
+            for key in _READ_ONLY_OMIT:
+                data.pop(key, None)
+        return data
 
 
 def to_monitor_response(
@@ -142,12 +160,14 @@ def to_monitor_response(
     link: MonitorBadgeLink,
     running: bool,
     ping_key: str | None,
+    *,
+    reveal_secrets: bool,
 ) -> MonitorResponse:
     """A monitor that has never had its set replaced reports no channel ids.
 
     ``running`` is supplied by the caller. It is not a column on the monitor.
     ``slug_ping_url`` is null when the monitor has no slug. ``ping_key`` is
-    not logged.
+    not logged. A read-only caller leaves out the ping URL fields.
     """
     stored = list(channel_ids) if monitor.channels_customized else []
     slug = monitor.slug
@@ -178,6 +198,7 @@ def to_monitor_response(
             TagBadgeResponse(tag=item.tag, badge_url=badge_url_for(item.token))
             for item in link.tag_badges
         ],
+        reveal_secrets=reveal_secrets,
     )
 
 

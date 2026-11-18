@@ -9,7 +9,7 @@ from alertify.auth.service import AuthContext
 from alertify.db.models.enums import MemberRole
 from alertify.db.models.identity import Workspace
 from alertify.workspaces import update_reminder, update_report
-from services.api.deps import get_session, get_workspace_context
+from services.api.deps import get_session, get_workspace_context, require_write
 from services.api.workspace_schemas import WorkspaceSettingsRequest, WorkspaceSettingsResponse
 
 router = APIRouter(prefix="/v1/workspace", tags=["workspace"])
@@ -27,7 +27,7 @@ async def get_workspace(
 @router.patch("", response_model=WorkspaceSettingsResponse)
 async def patch_workspace(
     body: WorkspaceSettingsRequest,
-    context: AuthContext = Depends(get_workspace_context),
+    context: AuthContext = Depends(require_write),
     session: AsyncSession = Depends(get_session),
 ) -> WorkspaceSettingsResponse:
     if context.role != MemberRole.OWNER.value:
