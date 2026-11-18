@@ -14,7 +14,7 @@ from alertify.config import settings
 from alertify.db.models.delivery import Channel
 from alertify.db.models.enums import PingKind
 from alertify.db.models.identity import ApiKey, Workspace
-from alertify.db.models.monitoring import Monitor, Project
+from alertify.db.models.monitoring import ChannelGroup, Monitor, Project
 from alertify.db.session import session_factory
 from alertify.pings import record_ping
 from tests.conftest import _open_client
@@ -39,6 +39,7 @@ _MONITOR_PUBLIC = {
     "updated_at",
     "channels_customized",
     "channel_ids",
+    "group_ids",
     "only_post",
     "description",
     "keyword_filtering",
@@ -311,6 +312,7 @@ async def test_read_only_key_cannot_create_or_change(
         "monitors": await _count(Monitor),
         "projects": await _count(Project),
         "channels": await _count(Channel),
+        "groups": await _count(ChannelGroup),
         "keys": await _count(ApiKey),
         "name": await _column(Monitor, monitor_id, "name"),
         "status": await _column(Monitor, monitor_id, "status"),
@@ -331,6 +333,14 @@ async def test_read_only_key_cannot_create_or_change(
         ("POST", f"/v1/monitors/{monitor_id}/pause", None),
         ("POST", f"/v1/monitors/{monitor_id}/resume", None),
         ("PUT", f"/v1/monitors/{monitor_id}/channels", {"channel_ids": []}),
+        ("PUT", f"/v1/monitors/{monitor_id}/groups", {"group_ids": []}),
+        (
+            "POST",
+            "/v1/channel-groups",
+            {"name": "Nope", "channel_ids": [str(channel_id)]},
+        ),
+        ("PATCH", f"/v1/channel-groups/{uuid.uuid4()}", {"name": "Nope"}),
+        ("DELETE", f"/v1/channel-groups/{uuid.uuid4()}", None),
         ("DELETE", f"/v1/monitors/{monitor_id}", None),
         ("POST", "/v1/projects", {"name": "Extra"}),
         ("PATCH", f"/v1/projects/{project_id}", {"name": "Renamed"}),
@@ -358,6 +368,7 @@ async def test_read_only_key_cannot_create_or_change(
     assert await _count(Monitor) == before["monitors"]
     assert await _count(Project) == before["projects"]
     assert await _count(Channel) == before["channels"]
+    assert await _count(ChannelGroup) == before["groups"]
     assert await _count(ApiKey) == before["keys"]
     assert await _column(Monitor, monitor_id, "name") == before["name"]
     assert await _column(Monitor, monitor_id, "status") == before["status"]

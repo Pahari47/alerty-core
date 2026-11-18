@@ -14,6 +14,7 @@ from alertify.db.models.enums import ScheduleType
 from alertify.db.models.monitoring import Monitor
 from alertify.monitors.channels import list_monitor_channel_ids, replace_monitor_channels
 from alertify.monitors.errors import InvalidMonitor
+from alertify.monitors.groups import list_monitor_group_ids, replace_monitor_groups
 from alertify.monitors.schedule import interval_of_seconds
 from alertify.monitors.service import create_monitor, get_monitor
 
@@ -34,9 +35,11 @@ async def clone_monitor(
     description, and keyword fields. The name is ``Copy of `` plus the source
     name, cut to 200 characters so the prefix stays. The slug is left null.
     Status is new, with a new ping token and a new badge, and no pings or
-    incidents. A channel set that was never replaced stays that way. A
-    replaced set is stored again, including an empty list and a disabled
-    channel. A missing monitor, including one in another workspace, raises
+    incidents. A channel set that was never replaced, and no attached group,
+    stays that way. A replaced set is stored again, including an empty list
+    and a disabled channel. The same groups are attached. Group members are
+    not copied into the explicit channel ids. A source with any group is
+    customized. A missing monitor, including one in another workspace, raises
     the same error as get. Plan failures raise before any row is inserted,
     and the source row is not changed.
     """
@@ -57,6 +60,7 @@ async def clone_monitor(
     channel_ids = (
         await list_monitor_channel_ids(session, workspace_id, source.id) if customized else []
     )
+    group_ids = await list_monitor_group_ids(session, workspace_id, source.id)
 
     cloned = await create_monitor(
         session,
@@ -76,9 +80,11 @@ async def clone_monitor(
         start_keywords=start_keywords,
         keyword_no_match=keyword_no_match,
     )
-    if not customized:
-        return cloned
-    return await replace_monitor_channels(session, workspace_id, cloned.id, channel_ids)
+    if customized:
+        cloned = await replace_monitor_channels(session, workspace_id, cloned.id, channel_ids)
+    if group_ids:
+        cloned = await replace_monitor_groups(session, workspace_id, cloned.id, group_ids)
+    return cloned
 
 
 def _clone_name(source_name: str) -> str:

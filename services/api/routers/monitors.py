@@ -22,10 +22,13 @@ from alertify.monitors import (
     create_monitor,
     delete_monitor,
     get_monitor,
+    group_ids_by_monitor,
     list_monitor_channel_ids,
+    list_monitor_group_ids,
     list_monitors,
     pause_monitor,
     replace_monitor_channels,
+    replace_monitor_groups,
     resume_monitor,
     running_by_monitor,
     update_monitor,
@@ -38,6 +41,7 @@ from services.api.monitor_schemas import (
     IncidentsResponse,
     MonitorChannelsRequest,
     MonitorCreateRequest,
+    MonitorGroupsRequest,
     MonitorResponse,
     MonitorUpdateRequest,
     PingResponse,
@@ -115,6 +119,7 @@ async def list_monitors_route(
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
     channel_ids = await channel_ids_by_monitor(session, monitors)
+    group_ids = await group_ids_by_monitor(session, monitors)
     links = await links_for_monitors(session, monitors)
     running = await running_by_monitor(session, context.workspace.id, monitors, now)
     keys = await _ping_keys(session, context.workspace.id, monitors)
@@ -122,6 +127,7 @@ async def list_monitors_route(
         to_monitor_response(
             monitor,
             channel_ids[monitor.id],
+            group_ids[monitor.id],
             links[monitor.id],
             running[monitor.id],
             keys.get(monitor.project_id) if monitor.project_id is not None else None,
@@ -331,6 +337,34 @@ async def replace_monitor_channels_route(
     return response
 
 
+@router.put("/{monitor_id}/groups", response_model=MonitorResponse)
+async def replace_monitor_groups_route(
+    monitor_id: UUID,
+    body: MonitorGroupsRequest,
+    context: AuthContext = Depends(require_write),
+    session: AsyncSession = Depends(get_session),
+) -> MonitorResponse:
+    try:
+        monitor = await replace_monitor_groups(
+            session,
+            context.workspace.id,
+            monitor_id,
+            body.group_ids,
+        )
+        now = datetime.now(timezone.utc)
+        response = await _monitor_response(
+            session,
+            context.workspace.id,
+            monitor,
+            now,
+            reveal_secrets=True,
+        )
+    except _DOMAIN_ERRORS as exc:
+        _raise_domain(exc)
+    await session.commit()
+    return response
+
+
 async def _monitor_response(
     session: AsyncSession,
     workspace_id: UUID,
@@ -340,6 +374,7 @@ async def _monitor_response(
     reveal_secrets: bool,
 ) -> MonitorResponse:
     channel_ids = await list_monitor_channel_ids(session, workspace_id, monitor.id)
+    group_ids = await list_monitor_group_ids(session, workspace_id, monitor.id)
     links = await links_for_monitors(session, [monitor])
     running = await running_by_monitor(session, workspace_id, [monitor], now)
     keys = await _ping_keys(session, workspace_id, [monitor])
@@ -347,6 +382,7 @@ async def _monitor_response(
     return to_monitor_response(
         monitor,
         channel_ids,
+        group_ids,
         links[monitor.id],
         running[monitor.id],
         ping_key,

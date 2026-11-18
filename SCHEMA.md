@@ -29,6 +29,13 @@ erDiagram
     workspaces ||--o{ incidents : workspace_id
     monitors ||--o{ incidents : monitor_id
     workspaces ||--o{ channels : workspace_id
+    workspaces ||--o{ channel_groups : workspace_id
+    workspaces ||--o{ channel_group_channels : workspace_id
+    channel_groups ||--o{ channel_group_channels : group_id
+    channels ||--o{ channel_group_channels : channel_id
+    workspaces ||--o{ monitor_channel_groups : workspace_id
+    monitors ||--o{ monitor_channel_groups : monitor_id
+    channel_groups ||--o{ monitor_channel_groups : group_id
     workspaces ||--o{ events : workspace_id
     monitors ||--o{ events : monitor_id
     workspaces ||--o{ notifications : workspace_id
@@ -172,6 +179,29 @@ erDiagram
         timestamptz created_at
         timestamptz updated_at
     }
+    channel_groups {
+        uuid id PK
+        uuid workspace_id FK
+        string name
+        timestamptz created_at
+        timestamptz updated_at
+    }
+    channel_group_channels {
+        uuid id PK
+        uuid workspace_id FK
+        uuid group_id FK
+        uuid channel_id FK
+        timestamptz created_at
+        timestamptz updated_at
+    }
+    monitor_channel_groups {
+        uuid id PK
+        uuid workspace_id FK
+        uuid monitor_id FK
+        uuid group_id FK
+        timestamptz created_at
+        timestamptz updated_at
+    }
     events {
         uuid id PK
         uuid workspace_id FK
@@ -259,6 +289,17 @@ erDiagram
 | incidents | `uq_incidents_one_open` | monitor_id | unique, partial: resolved_at IS NULL |
 | channels | `pk_channels` | id | primary key |
 | channels | `ix_channels_workspace_id` | workspace_id |  |
+| channel_groups | `pk_channel_groups` | id | primary key |
+| channel_groups | `uq_channel_groups_workspace_id_name` | workspace_id, name | unique |
+| channel_groups | `ix_channel_groups_workspace_id` | workspace_id |  |
+| channel_group_channels | `pk_channel_group_channels` | id | primary key |
+| channel_group_channels | `uq_channel_group_channels_group_id_channel_id` | group_id, channel_id | unique |
+| channel_group_channels | `ix_channel_group_channels_channel_id` | channel_id |  |
+| channel_group_channels | `ix_channel_group_channels_workspace_id` | workspace_id |  |
+| monitor_channel_groups | `pk_monitor_channel_groups` | id | primary key |
+| monitor_channel_groups | `uq_monitor_channel_groups_monitor_id_group_id` | monitor_id, group_id | unique |
+| monitor_channel_groups | `ix_monitor_channel_groups_group_id` | group_id |  |
+| monitor_channel_groups | `ix_monitor_channel_groups_workspace_id` | workspace_id |  |
 | events | `pk_events` | id | primary key |
 | events | `ix_events_monitor_id` | monitor_id |  |
 | events | `ix_events_unprocessed` | created_at | partial: processed_at IS NULL |

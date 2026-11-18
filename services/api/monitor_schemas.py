@@ -108,6 +108,10 @@ class MonitorChannelsRequest(BaseModel):
     channel_ids: list[uuid.UUID]
 
 
+class MonitorGroupsRequest(BaseModel):
+    group_ids: list[uuid.UUID]
+
+
 class IntervalScheduleResponse(BaseModel):
     type: Literal["interval"]
     every: int
@@ -150,6 +154,7 @@ class MonitorResponse(BaseModel):
     updated_at: datetime
     channels_customized: bool
     channel_ids: list[uuid.UUID]
+    group_ids: list[uuid.UUID]
     only_post: bool
     description: str | None
     keyword_filtering: bool
@@ -175,6 +180,7 @@ class MonitorResponse(BaseModel):
 def to_monitor_response(
     monitor: Monitor,
     channel_ids: list[uuid.UUID],
+    group_ids: list[uuid.UUID],
     link: MonitorBadgeLink,
     running: bool,
     ping_key: str | None,
@@ -183,9 +189,11 @@ def to_monitor_response(
 ) -> MonitorResponse:
     """A monitor that has never had its set replaced reports no channel ids.
 
-    ``running`` is supplied by the caller. It is not a column on the monitor.
+    ``group_ids`` is the attached groups, ordered by the caller. ``running``
+    is supplied by the caller. It is not a column on the monitor.
     ``slug_ping_url`` is null when the monitor has no slug. ``ping_key`` is
     not logged. A read-only caller leaves out the ping URL fields.
+    ``channel_ids`` stays the explicit stored ids.
     """
     stored = list(channel_ids) if monitor.channels_customized else []
     slug = monitor.slug
@@ -208,6 +216,7 @@ def to_monitor_response(
         updated_at=monitor.updated_at,
         channels_customized=monitor.channels_customized,
         channel_ids=stored,
+        group_ids=list(group_ids),
         only_post=monitor.only_post,
         description=monitor.description,
         keyword_filtering=monitor.keyword_filtering,

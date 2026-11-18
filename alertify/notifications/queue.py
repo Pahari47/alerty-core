@@ -29,11 +29,12 @@ _BACKOFF_CAP_SECONDS = 960
 async def enqueue_one(session: AsyncSession, now: datetime) -> Event | None:
     """Lock one unprocessed down or recovered event and insert its notifications.
 
-    The monitor's channel set is read now. A set that was never replaced
-    alerts every enabled channel in that workspace. After a replace, only a
-    stored channel that is still enabled gets a pending row. An event with
-    none is marked processed and returned. Returns None when nothing is
-    waiting. Does not select an event that already has notifications.
+    The monitor's resulting channel set is read now. No attached group and a
+    set that was never replaced alerts every enabled channel in that workspace.
+    Otherwise each distinct enabled channel stored on the monitor or currently
+    in an attached group gets one pending row. An event with none is marked
+    processed and returned. Returns None when nothing is waiting. Does not
+    select an event that already has notifications.
     """
     moment = _require_aware(now)
     already_queued = (

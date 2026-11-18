@@ -286,6 +286,92 @@ class MonitorChannel(Base):
     updated_at: Mapped[datetime] = updated_at_column()
 
 
+class ChannelGroup(Base):
+    """A named bundle of channels in one workspace. It is not a send target."""
+
+    __tablename__ = "channel_groups"
+    __table_args__ = (
+        not_blank("name", "name_not_blank"),
+        UniqueConstraint(
+            "workspace_id",
+            "name",
+            name="uq_channel_groups_workspace_id_name",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    workspace_id: Mapped[uuid.UUID] = workspace_fk()
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    created_at: Mapped[datetime] = created_at_column()
+    updated_at: Mapped[datetime] = updated_at_column()
+
+
+class ChannelGroupChannel(Base):
+    """One channel in a group.
+
+    Deleting the group or the channel deletes this row. A group may have
+    no members after an update.
+    """
+
+    __tablename__ = "channel_group_channels"
+    __table_args__ = (
+        UniqueConstraint(
+            "group_id",
+            "channel_id",
+            name="uq_channel_group_channels_group_id_channel_id",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    workspace_id: Mapped[uuid.UUID] = workspace_fk()
+    group_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("channel_groups.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    channel_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("channels.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    created_at: Mapped[datetime] = created_at_column()
+    updated_at: Mapped[datetime] = updated_at_column()
+
+
+class MonitorChannelGroup(Base):
+    """A group attached to a monitor.
+
+    Attaching a group does not copy its channels into ``monitor_channels``.
+    Deleting the monitor or the group deletes this row.
+    """
+
+    __tablename__ = "monitor_channel_groups"
+    __table_args__ = (
+        UniqueConstraint(
+            "monitor_id",
+            "group_id",
+            name="uq_monitor_channel_groups_monitor_id_group_id",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    workspace_id: Mapped[uuid.UUID] = workspace_fk()
+    monitor_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("monitors.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    group_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("channel_groups.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    created_at: Mapped[datetime] = created_at_column()
+    updated_at: Mapped[datetime] = updated_at_column()
+
+
 class Ping(Base):
     """Append-only record of one received heartbeat."""
 

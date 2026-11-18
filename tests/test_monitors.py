@@ -52,6 +52,7 @@ _RESPONSE_KEYS = {
     "updated_at",
     "channels_customized",
     "channel_ids",
+    "group_ids",
     "only_post",
     "description",
     "keyword_filtering",
@@ -255,6 +256,7 @@ async def test_create_interval_monitor(client: AsyncClient) -> None:
     assert left["schedule"] == {"type": "interval", "every": 30, "unit": "minutes"}
     assert left["channels_customized"] is False
     assert left["channel_ids"] == []
+    assert left["group_ids"] == []
     assert right["schedule"] == {"type": "interval", "every": 2, "unit": "hours"}
     assert right["channels_customized"] is False
     assert right["channel_ids"] == []
@@ -1647,6 +1649,7 @@ async def test_clone_without_a_custom_channel_set(client: AsyncClient) -> None:
     assert body["name"] == "Copy of Plain"
     assert body["channels_customized"] is False
     assert body["channel_ids"] == []
+    assert body["group_ids"] == []
     assert body["description"] is None
     assert body["status"] == "new"
     assert body["running"] is False

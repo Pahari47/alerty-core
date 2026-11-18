@@ -6,6 +6,11 @@ from alertify.monitors.channels import (
     list_monitor_channel_ids,
     replace_monitor_channels,
 )
+from alertify.monitors.groups import (
+    group_ids_by_monitor,
+    list_monitor_group_ids,
+    replace_monitor_groups,
+)
 from alertify.monitors.clone import clone_monitor
 from alertify.monitors.errors import (
     InvalidMonitor,
@@ -49,14 +54,17 @@ __all__ = [
     "create_monitor",
     "delete_monitor",
     "get_monitor",
+    "group_ids_by_monitor",
     "interval_deadline",
     "list_monitor_channel_ids",
+    "list_monitor_group_ids",
     "list_monitors",
     "mark_monitor_down",
     "next_deadline",
     "parse_schedule",
     "pause_monitor",
     "replace_monitor_channels",
+    "replace_monitor_groups",
     "resume_monitor",
     "running_by_monitor",
     "update_monitor",
