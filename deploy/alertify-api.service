@@ -1,5 +1,5 @@
 [Unit]
-Description=Alertify API
+Description=Alerty API
 After=network.target postgresql.service
 
 [Service]

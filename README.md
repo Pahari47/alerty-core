@@ -1,6 +1,6 @@
-# Alertify API
+# Alerty API
 
-FastAPI starter for Alertify.
+FastAPI starter for Alerty.
 
 ## Setup
 

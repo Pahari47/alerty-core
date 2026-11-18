@@ -27,7 +27,7 @@ _SLACK_URL = "https://hooks.slack.com/services/T00/B00/secret"
 _TOKEN = "123456:ABC"
 _WEBHOOK_URL = "https://ops.example.com/hooks/alertify"
 _SECRET = "top-secret"
-_TEST_TEXT = "Alertify test alert."
+_TEST_TEXT = "Alerty test alert."
 
 
 def _monitor() -> dict[str, object]:

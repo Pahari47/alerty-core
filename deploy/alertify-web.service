@@ -1,5 +1,5 @@
 [Unit]
-Description=Alertify web
+Description=Alerty web
 After=network.target
 
 [Service]

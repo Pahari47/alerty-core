@@ -19,4 +19,4 @@ app.include_router(health.router, prefix="/api")
 
 @app.get("/")
 def root() -> dict[str, str]:
-    return {"message": "Alertify API is running"}
+    return {"message": "Alerty API is running"}

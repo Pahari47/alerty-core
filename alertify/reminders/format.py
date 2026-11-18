@@ -2,7 +2,7 @@
 
 from alertify.reports.format import format_duration
 
-TITLE = "Alertify down reminder"
+TITLE = "Alerty down reminder"
 
 
 def render_reminder(monitors: list[tuple[str, str, int]]) -> tuple[str, str]:

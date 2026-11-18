@@ -1,5 +1,5 @@
 [Unit]
-Description=Alertify ingest
+Description=Alerty ingest
 After=network.target postgresql.service
 
 [Service]

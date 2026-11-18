@@ -2,7 +2,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    app_name: str = "Alertify API"
+    app_name: str = "Alerty API"
     environment: str = "development"
     cors_origins: list[str] = ["http://localhost:3000"]
 

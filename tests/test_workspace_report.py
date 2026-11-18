@@ -199,9 +199,9 @@ async def test_duration_words_and_report_text() -> None:
             ("Ungrouped", [ReportedMonitor("B", "paused", 0, 0, 0, 0)]),
         ],
     )
-    assert subject == "Alertify weekly report"
+    assert subject == "Alerty weekly report"
     assert body == (
-        "Alertify weekly report\n"
+        "Alerty weekly report\n"
         "\n"
         "Alpha\n"
         "A \u2014 Down \u2014 this month 1 downtime, 45s \u2014 last month 0 downtimes, 0s\n"
@@ -524,7 +524,7 @@ async def test_monthly_report_groups_monitors_and_splits_open_incidents(smtp: No
     assert len(transport.messages) == 1
     message = transport.messages[0]
     assert message["recipient"] == "winner@example.com"
-    assert message["subject"] == "Alertify monthly report"
+    assert message["subject"] == "Alerty monthly report"
     assert message["host"] == "smtp.example.com"
     assert message["port"] == 2525
     assert message["username"] == "report-user"
@@ -532,7 +532,7 @@ async def test_monthly_report_groups_monitors_and_splits_open_incidents(smtp: No
     assert message["sender"] == "reports@example.com"
     assert message["starttls"] is False
     expected = _body(
-        "Alertify monthly report",
+        "Alerty monthly report",
         [
             (
                 "Alpha",
@@ -617,9 +617,9 @@ async def test_enabling_during_the_month_waits_until_the_next_month(smtp: None) 
     april = datetime(2026, 4, 1, tzinfo=UTC)
     assert await run_report_pass(april, transport=transport) == 1
     assert len(transport.messages) == 1
-    assert transport.messages[0]["subject"] == "Alertify monthly report"
+    assert transport.messages[0]["subject"] == "Alerty monthly report"
     assert transport.messages[0]["body"] == _body(
-        "Alertify monthly report",
+        "Alerty monthly report",
         [("Ungrouped", [_line("Heartbeat", "Up", 0, "0s", 0, "0s")])],
     )
     assert (await _state(workspace_id))["report_sent_period"] == "monthly:2026-04"
@@ -681,8 +681,8 @@ async def test_weekly_report_follows_monday_utc(smtp: None) -> None:
 
     next_monday = _MONDAY + timedelta(days=7)
     assert await run_report_pass(next_monday, transport=transport) == 1
-    assert transport.messages[0]["subject"] == "Alertify weekly report"
-    assert transport.messages[0]["body"].splitlines()[0] == "Alertify weekly report"
+    assert transport.messages[0]["subject"] == "Alerty weekly report"
+    assert transport.messages[0]["body"].splitlines()[0] == "Alerty weekly report"
     assert (await _state(workspace_id))["report_sent_period"] == weekly_period(next_monday)[1]
     assert await run_report_pass(next_monday + timedelta(hours=3), transport=transport) == 0
     assert len(transport.messages) == 1

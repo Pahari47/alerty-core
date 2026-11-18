@@ -4,8 +4,8 @@ from dataclasses import dataclass
 
 from alertify.db.models.enums import MonitorStatus, ReportCadence
 
-WEEKLY_TITLE = "Alertify weekly report"
-MONTHLY_TITLE = "Alertify monthly report"
+WEEKLY_TITLE = "Alerty weekly report"
+MONTHLY_TITLE = "Alerty monthly report"
 UNGROUPED = "Ungrouped"
 
 _TITLES = {

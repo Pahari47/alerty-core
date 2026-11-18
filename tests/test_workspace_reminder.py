@@ -28,9 +28,9 @@ from tests.conftest import _open_client
 UTC = timezone.utc
 _PASSWORD = "correct-horse"
 _INTERVAL = {"type": "interval", "every": 30, "unit": "minutes"}
-_TITLE = "Alertify down reminder"
+_TITLE = "Alerty down reminder"
 _EXAMPLE = (
-    "Alertify down reminder\n"
+    "Alerty down reminder\n"
     "\n"
     "Nightly backup \u2014 Client work \u2014 2h 5m\n"
     "Heartbeat \u2014 Ungrouped \u2014 10m 0s\n"
@@ -957,7 +957,7 @@ async def test_run_once_sends_the_report_then_the_reminder(smtp: None) -> None:
     transport = Recorder()
     await run_once(moment, transport=transport)
     assert [message["subject"] for message in transport.messages] == [
-        "Alertify monthly report",
+        "Alerty monthly report",
         _TITLE,
     ]
     assert (await _state(workspace_id))["report_sent_period"] == "monthly:2026-03"

@@ -1,5 +1,5 @@
 [Unit]
-Description=Alertify forwarder
+Description=Alerty forwarder
 After=network.target postgresql.service
 
 [Service]

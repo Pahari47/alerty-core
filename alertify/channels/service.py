@@ -20,7 +20,7 @@ from alertify.notifications.transport import Transport, default_transport
 from alertify.plans import ChannelAllowance, enforce_plan
 
 _NAME_MAX = 200
-_TEST_TEXT = "Alertify test alert."
+_TEST_TEXT = "Alerty test alert."
 
 ChannelSender = Callable[[Channel], Awaitable[None]]
 
@@ -183,7 +183,7 @@ async def deliver_test_alert(
     channel: Channel,
     transport: Transport | None = None,
 ) -> None:
-    """Send ``Alertify test alert.`` with the channel's real sender.
+    """Send ``Alerty test alert.`` with the channel's real sender.
 
     Uses ``transport`` when the caller supplies one, otherwise the process
     HTTP and SMTP transport. Enabled is ignored. Nothing is written.
