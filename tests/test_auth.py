@@ -183,6 +183,12 @@ async def test_signup_stores_hash_creates_owner_workspace_and_cookie(
     assert user.picture_url is None
     membership = await _memberships()
     assert membership == [("owner", "Ada's workspace")]
+    projects = await client.get("/v1/projects")
+    assert projects.status_code == 200
+    assert [row["name"] for row in projects.json()] == ["Default"]
+    assert "ping_key" not in projects.json()[0]
+    assert isinstance(projects.json()[0]["badge_token"], str)
+    assert isinstance(projects.json()[0]["badge_url"], str)
 
 
 async def test_duplicate_signup_is_conflict_and_does_not_create_a_workspace(
@@ -320,6 +326,10 @@ async def test_google_new_user_then_same_sub_does_not_create_another_workspace(
     assert user.picture_url == "https://lh3.googleusercontent.com/a/pat"
     assert body["user"]["picture_url"] == "https://lh3.googleusercontent.com/a/pat"
     assert await _counts() == {"users": 1, "workspaces": 1, "memberships": 1}
+    projects = await client.get("/v1/projects")
+    assert [row["name"] for row in projects.json()] == ["Default"]
+    assert "ping_key" not in projects.json()[0]
+    assert isinstance(projects.json()[0]["badge_token"], str)
 
     google_identities["again"] = GoogleClaims(
         sub="sub-pat",
@@ -337,6 +347,7 @@ async def test_google_new_user_then_same_sub_does_not_create_another_workspace(
     assert second.json()["user"]["picture_url"] == "https://lh3.googleusercontent.com/a/pat"
     assert second.json()["workspace"]["id"] == body["workspace"]["id"]
     assert await _counts() == {"users": 1, "workspaces": 1, "memberships": 1}
+    assert [row["name"] for row in (await client.get("/v1/projects")).json()] == ["Default"]
 
 
 async def test_google_links_existing_email_and_rejects_a_different_sub(
@@ -350,6 +361,7 @@ async def test_google_links_existing_email_and_rejects_a_different_sub(
     assert signup_response.status_code == 201
     created = signup_response.json()
     before = await _counts()
+    assert [row["name"] for row in (await client.get("/v1/projects")).json()] == ["Default"]
 
     google_identities["link"] = GoogleClaims(
         sub="sub-ada",
@@ -385,6 +397,7 @@ async def test_google_links_existing_email_and_rejects_a_different_sub(
     user = await _user("ada@example.com")
     assert user is not None
     assert user.google_sub == "sub-ada"
+    assert [row["name"] for row in (await client.get("/v1/projects")).json()] == ["Default"]
 
 
 async def test_google_rejects_unverified_email_bad_token_and_missing_config(

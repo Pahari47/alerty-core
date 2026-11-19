@@ -69,6 +69,7 @@ erDiagram
         string reminder
         timestamptz reminder_enabled_at "nullable"
         timestamptz reminder_sent_at "nullable"
+        string ping_key UK "nullable"
         timestamptz created_at
         timestamptz updated_at
     }
@@ -107,7 +108,6 @@ erDiagram
         uuid id PK
         uuid workspace_id FK
         string name
-        string ping_key UK
         timestamptz created_at
         timestamptz updated_at
     }
@@ -257,6 +257,7 @@ erDiagram
 | plans | `uq_plans_code` | code | unique |
 | plans | `uq_plans_one_default` | is_default | unique, partial: is_default |
 | workspaces | `pk_workspaces` | id | primary key |
+| workspaces | `uq_workspaces_ping_key` | ping_key | unique |
 | workspaces | `ix_workspaces_plan_id` | plan_id |  |
 | users | `pk_users` | id | primary key |
 | users | `uq_users_email` | email | unique |
@@ -269,13 +270,13 @@ erDiagram
 | api_keys | `ix_api_keys_created_by_user_id` | created_by_user_id |  |
 | api_keys | `ix_api_keys_workspace_id` | workspace_id |  |
 | projects | `pk_projects` | id | primary key |
-| projects | `uq_projects_ping_key` | ping_key | unique |
 | projects | `ix_projects_workspace_id` | workspace_id |  |
 | monitors | `pk_monitors` | id | primary key |
 | monitors | `uq_monitors_ping_token` | ping_token | unique |
 | monitors | `ix_monitors_due` | next_expected_at | partial: status IN ('new', 'up') |
 | monitors | `ix_monitors_project_id` | project_id |  |
 | monitors | `ix_monitors_workspace_id` | workspace_id |  |
+| monitors | `uq_monitors_workspace_id_slug` | workspace_id, slug | unique, partial: slug IS NOT NULL |
 | monitor_channels | `pk_monitor_channels` | id | primary key |
 | monitor_channels | `uq_monitor_channels_monitor_id_channel_id` | monitor_id, channel_id | unique |
 | monitor_channels | `ix_monitor_channels_channel_id` | channel_id |  |

@@ -11,6 +11,7 @@ from alertify.badges import tokens_for_projects
 from alertify.db.models.monitoring import Project
 from alertify.projects import (
     InvalidProject,
+    ProjectNotEmpty,
     ProjectNotFound,
     create_project,
     delete_project,
@@ -26,7 +27,7 @@ from services.api.project_schemas import (
 
 router = APIRouter(prefix="/v1/projects", tags=["projects"])
 
-_DOMAIN_ERRORS = (InvalidProject, ProjectNotFound)
+_DOMAIN_ERRORS = (InvalidProject, ProjectNotEmpty, ProjectNotFound)
 
 
 @router.post("", status_code=201, response_model=ProjectResponse)
@@ -37,7 +38,7 @@ async def create_project_route(
 ) -> ProjectResponse:
     try:
         project = await create_project(session, context.workspace.id, body.name)
-        response = await _project_response(session, project, reveal_secrets=True)
+        response = await _project_response(session, project)
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
     await session.commit()
@@ -51,14 +52,7 @@ async def list_projects_route(
 ) -> list[ProjectResponse]:
     projects = await list_projects(session, context.workspace.id)
     tokens = await tokens_for_projects(session, projects)
-    return [
-        to_project_response(
-            project,
-            tokens[project.id],
-            reveal_secrets=context.is_write,
-        )
-        for project in projects
-    ]
+    return [to_project_response(project, tokens[project.id]) for project in projects]
 
 
 @router.patch("/{project_id}", response_model=ProjectResponse)
@@ -75,7 +69,7 @@ async def rename_project_route(
             project_id,
             body.name,
         )
-        response = await _project_response(session, project, reveal_secrets=True)
+        response = await _project_response(session, project)
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
     await session.commit()
@@ -96,22 +90,13 @@ async def delete_project_route(
     return Response(status_code=204)
 
 
-async def _project_response(
-    session: AsyncSession,
-    project: Project,
-    *,
-    reveal_secrets: bool,
-) -> ProjectResponse:
+async def _project_response(session: AsyncSession, project: Project) -> ProjectResponse:
     tokens = await tokens_for_projects(session, [project])
-    return to_project_response(
-        project,
-        tokens[project.id],
-        reveal_secrets=reveal_secrets,
-    )
+    return to_project_response(project, tokens[project.id])
 
 
 def _raise_domain(exc: Exception) -> NoReturn:
-    if isinstance(exc, InvalidProject):
+    if isinstance(exc, (InvalidProject, ProjectNotEmpty)):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if isinstance(exc, ProjectNotFound):
         raise HTTPException(status_code=404, detail=str(exc)) from exc

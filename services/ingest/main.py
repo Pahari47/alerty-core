@@ -18,6 +18,7 @@ from starlette.convertors import Convertor, register_url_convertor
 from alertify.config import settings
 from alertify.db.models.enums import PingKind
 from alertify.db.session import session_factory
+from alertify.monitors.errors import InvalidMonitor, SlugConflict
 from alertify.monitors.slug import is_legal_slug
 from alertify.pings import (
     AmbiguousSlug,
@@ -319,6 +320,10 @@ def _plain_error(exc: Exception) -> PlainTextResponse | None:
         return PlainTextResponse("Slug not found\n", status_code=404)
     if isinstance(exc, AmbiguousSlug):
         return PlainTextResponse("Ambiguous slug\n", status_code=409)
+    if isinstance(exc, SlugConflict):
+        return PlainTextResponse(f"{exc}\n", status_code=409)
+    if isinstance(exc, InvalidMonitor):
+        return PlainTextResponse(f"{exc}\n", status_code=400)
     if isinstance(exc, OnlyPost):
         return PlainTextResponse("Only POST\n")
     if isinstance(exc, PlanLimit):
@@ -346,3 +351,79 @@ async def _read_body(request: Request) -> str | None:
             break
         kept.extend(chunk)
     return decode_body(bytes(kept))
+
+
+# Root aliases for ping.alerty.in. /ping/... stays registered above so a
+# legacy path is not read as a slug whose key is the word "ping". /health
+# is registered first and is not a ping.
+@app.post("/{token}/log")
+async def root_log(token: str, request: Request) -> PlainTextResponse:
+    return await ping_log(token, request)
+
+
+@app.post("/{key}/{slug}/log")
+async def root_slug_log(key: str, slug: str, request: Request) -> PlainTextResponse:
+    return await slug_log(key, slug, request)
+
+
+@app.head("/{token}/start")
+@app.get("/{token}/start")
+@app.post("/{token}/start")
+async def root_start(token: str, request: Request) -> PlainTextResponse:
+    return await ping_start(token, request)
+
+
+@app.head("/{key}/{slug}/start")
+@app.get("/{key}/{slug}/start")
+@app.post("/{key}/{slug}/start")
+async def root_slug_start(key: str, slug: str, request: Request) -> PlainTextResponse:
+    return await slug_start(key, slug, request)
+
+
+@app.head("/{token}/fail")
+@app.get("/{token}/fail")
+@app.post("/{token}/fail")
+async def root_fail(token: str, request: Request) -> PlainTextResponse:
+    return await ping_fail(token, request)
+
+
+@app.head("/{key}/{slug}/fail")
+@app.get("/{key}/{slug}/fail")
+@app.post("/{key}/{slug}/fail")
+async def root_slug_fail(key: str, slug: str, request: Request) -> PlainTextResponse:
+    return await slug_fail(key, slug, request)
+
+
+@app.head("/{token}/")
+@app.get("/{token}/")
+@app.post("/{token}/")
+async def root_empty(token: str, request: Request) -> PlainTextResponse:
+    return await ping_empty(token, request)
+
+
+@app.head("/{key}/{slug}/")
+@app.get("/{key}/{slug}/")
+@app.post("/{key}/{slug}/")
+async def root_slug_empty(key: str, slug: str, request: Request) -> PlainTextResponse:
+    return await slug_empty(key, slug, request)
+
+
+@app.head("/{key}/{slug}/{code:exit}")
+@app.get("/{key}/{slug}/{code:exit}")
+@app.post("/{key}/{slug}/{code:exit}")
+async def root_slug_exit(key: str, slug: str, code: str, request: Request) -> PlainTextResponse:
+    return await slug_exit(key, slug, code, request)
+
+
+@app.head("/{token}/{code:exit}")
+@app.get("/{token}/{code:exit}")
+@app.post("/{token}/{code:exit}")
+async def root_exit(token: str, code: str, request: Request) -> PlainTextResponse:
+    return await ping_exit(token, code, request)
+
+
+@app.head("/{token}")
+@app.get("/{token}")
+@app.post("/{token}")
+async def root_success(token: str, request: Request) -> PlainTextResponse:
+    return await ping_success(token, request)

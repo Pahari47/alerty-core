@@ -28,20 +28,23 @@ async def clone_monitor(
     monitor_id: uuid.UUID,
     *,
     now: datetime,
+    slug: str | None = None,
 ) -> Monitor:
     """Insert a copy of this workspace's monitor and return it.
 
     The copy keeps the project, schedule, grace, tags, ``only_post``,
     description, and keyword fields. The name is ``Copy of `` plus the source
-    name, cut to 200 characters so the prefix stays. The slug is left null.
-    Status is new, with a new ping token and a new badge, and no pings or
-    incidents. A channel set that was never replaced, and no attached group,
-    stays that way. A replaced set is stored again, including an empty list
-    and a disabled channel. The same groups are attached. Group members are
-    not copied into the explicit channel ids. A source with any group is
-    customized. A missing monitor, including one in another workspace, raises
-    the same error as get. Plan failures raise before any row is inserted,
-    and the source row is not changed.
+    name, cut to 200 characters so the prefix stays. The slug is ``slug``,
+    not the source slug. Null means the copy has no slug. A string must be a
+    legal slug and unique in the workspace. Status is new, with a new ping
+    token and a new badge, and no pings or incidents. A channel set that was
+    never replaced, and no attached group, stays that way. A replaced set is
+    stored again, including an empty list and a disabled channel. The same
+    groups are attached. Group members are not copied into the explicit
+    channel ids. A source with any group is customized. A missing monitor,
+    including one in another workspace, raises the same error as get. Plan
+    failures raise before any row is inserted, and the source row is not
+    changed.
     """
     source = await get_monitor(session, workspace_id, monitor_id)
     name = _clone_name(source.name)
@@ -73,7 +76,7 @@ async def clone_monitor(
         now=now,
         only_post=only_post,
         description=description,
-        slug=None,
+        slug=slug,
         keyword_filtering=keyword_filtering,
         failure_keywords=failure_keywords,
         success_keywords=success_keywords,

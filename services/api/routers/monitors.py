@@ -4,11 +4,15 @@ from datetime import datetime, timezone
 from typing import NoReturn
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.exceptions import RequestValidationError
+from pydantic import ValidationError
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from alertify.auth.service import AuthContext
 from alertify.badges import links_for_monitors
+from alertify.db.models.identity import Workspace
 from alertify.db.models.monitoring import Monitor
 from alertify.incidents import list_incidents
 from alertify.monitors import (
@@ -17,11 +21,12 @@ from alertify.monitors import (
     MonitorNotFound,
     ProjectNotFound,
     ScheduleError,
+    SlugConflict,
     channel_ids_by_monitor,
     clone_monitor,
     create_monitor,
     delete_monitor,
-    get_monitor,
+    get_monitor_by_reference,
     group_ids_by_monitor,
     list_monitor_channel_ids,
     list_monitor_group_ids,
@@ -29,17 +34,18 @@ from alertify.monitors import (
     pause_monitor,
     replace_monitor_channels,
     replace_monitor_groups,
+    require_assigned_project,
     resume_monitor,
     running_by_monitor,
     update_monitor,
 )
 from alertify.pings import list_pings
 from alertify.plans import PlanLimit
-from alertify.projects import ping_keys_for_projects
 from services.api.deps import get_session, get_workspace_context, require_write
 from services.api.monitor_schemas import (
     IncidentsResponse,
     MonitorChannelsRequest,
+    MonitorCloneRequest,
     MonitorCreateRequest,
     MonitorGroupsRequest,
     MonitorResponse,
@@ -58,6 +64,7 @@ _DOMAIN_ERRORS = (
     ProjectNotFound,
     MonitorNotFound,
     MonitorConflict,
+    SlugConflict,
     PlanLimit,
 )
 
@@ -70,12 +77,13 @@ async def create_monitor_route(
 ) -> MonitorResponse:
     now = datetime.now(timezone.utc)
     try:
+        project_id = require_assigned_project(body.project_id)
         monitor = await create_monitor(
             session,
             context.workspace.id,
             name=body.name,
             grace_period_seconds=body.grace_period_seconds,
-            project_id=body.project_id,
+            project_id=project_id,
             tags=body.tags,
             schedule=body.schedule,
             now=now,
@@ -122,7 +130,7 @@ async def list_monitors_route(
     group_ids = await group_ids_by_monitor(session, monitors)
     links = await links_for_monitors(session, monitors)
     running = await running_by_monitor(session, context.workspace.id, monitors, now)
-    keys = await _ping_keys(session, context.workspace.id, monitors)
+    ping_key = context.workspace.ping_key
     return [
         to_monitor_response(
             monitor,
@@ -130,7 +138,7 @@ async def list_monitors_route(
             group_ids[monitor.id],
             links[monitor.id],
             running[monitor.id],
-            keys.get(monitor.project_id) if monitor.project_id is not None else None,
+            ping_key,
             reveal_secrets=context.is_write,
         )
         for monitor in monitors
@@ -167,13 +175,13 @@ async def list_incidents_route(
 
 @router.get("/{monitor_id}", response_model=MonitorResponse)
 async def get_monitor_route(
-    monitor_id: UUID,
+    monitor_id: str,
     context: AuthContext = Depends(get_workspace_context),
     session: AsyncSession = Depends(get_session),
 ) -> MonitorResponse:
     now = datetime.now(timezone.utc)
     try:
-        monitor = await get_monitor(session, context.workspace.id, monitor_id)
+        monitor = await get_monitor_by_reference(session, context.workspace.id, monitor_id)
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
     return await _monitor_response(
@@ -231,16 +239,19 @@ async def delete_monitor_route(
 @router.post("/{monitor_id}/clone", status_code=201, response_model=MonitorResponse)
 async def clone_monitor_route(
     monitor_id: UUID,
+    request: Request,
     context: AuthContext = Depends(require_write),
     session: AsyncSession = Depends(get_session),
 ) -> MonitorResponse:
     now = datetime.now(timezone.utc)
+    slug = await _clone_slug(request)
     try:
         monitor = await clone_monitor(
             session,
             context.workspace.id,
             monitor_id,
             now=now,
+            slug=slug,
         )
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
@@ -377,31 +388,35 @@ async def _monitor_response(
     group_ids = await list_monitor_group_ids(session, workspace_id, monitor.id)
     links = await links_for_monitors(session, [monitor])
     running = await running_by_monitor(session, workspace_id, [monitor], now)
-    keys = await _ping_keys(session, workspace_id, [monitor])
-    ping_key = keys.get(monitor.project_id) if monitor.project_id is not None else None
     return to_monitor_response(
         monitor,
         channel_ids,
         group_ids,
         links[monitor.id],
         running[monitor.id],
-        ping_key,
+        await _workspace_ping_key(session, workspace_id),
         reveal_secrets=reveal_secrets,
     )
 
 
-async def _ping_keys(
-    session: AsyncSession,
-    workspace_id: UUID,
-    monitors: list[Monitor],
-) -> dict[UUID, str]:
-    """Ping keys for monitors that have a slug. The key is not logged."""
-    project_ids = [
-        monitor.project_id
-        for monitor in monitors
-        if monitor.slug is not None and monitor.project_id is not None
-    ]
-    return await ping_keys_for_projects(session, workspace_id, project_ids)
+async def _workspace_ping_key(session: AsyncSession, workspace_id: UUID) -> str | None:
+    """The account ping key, or null when the account has not generated one.
+
+    The value is a secret. This function does not log it.
+    """
+    return await session.scalar(select(Workspace.ping_key).where(Workspace.id == workspace_id))
+
+
+async def _clone_slug(request: Request) -> str | None:
+    """An empty body means no slug. A JSON body may send null or a new slug."""
+    raw = await request.body()
+    if not raw.strip():
+        return None
+    try:
+        payload = MonitorCloneRequest.model_validate_json(raw)
+    except ValidationError as exc:
+        raise RequestValidationError(exc.errors()) from exc
+    return payload.slug
 
 
 def _updates(body: MonitorUpdateRequest) -> dict[str, object]:
@@ -444,6 +459,6 @@ def _raise_domain(exc: Exception) -> NoReturn:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     if isinstance(exc, MonitorNotFound):
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    if isinstance(exc, MonitorConflict):
+    if isinstance(exc, (MonitorConflict, SlugConflict)):
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     raise exc

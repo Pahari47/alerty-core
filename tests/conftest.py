@@ -74,8 +74,51 @@ async def client() -> AsyncIterator[AsyncClient]:
         yield async_client
 
 
+class _ApiClient(AsyncClient):
+    """Fill a missing monitor project with the account's Default project.
+
+    HTTP creates require a project. Tests that do not care which project
+    they use omit the field. A body that sets ``project_id``, including null,
+    is sent unchanged.
+    """
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)
+        self._default_project_id: str | None = None
+
+    async def post(self, url: str, **kwargs: object) -> object:
+        body = kwargs.get("json")
+        if isinstance(body, dict) and _is_monitor_create(url) and "project_id" not in body:
+            project_id = await self._lookup_default_project(kwargs.get("headers"))
+            if project_id is not None:
+                kwargs["json"] = {**body, "project_id": project_id}
+        return await super().post(url, **kwargs)
+
+    async def _lookup_default_project(self, headers: object) -> str | None:
+        if self._default_project_id is not None:
+            return self._default_project_id
+        response = await super().get("/v1/projects", headers=headers)
+        if response.status_code != 200:
+            return None
+        rows = response.json()
+        if not isinstance(rows, list):
+            return None
+        for row in rows:
+            if isinstance(row, dict) and row.get("name") == "Default" and isinstance(row.get("id"), str):
+                self._default_project_id = row["id"]
+                return self._default_project_id
+        return None
+
+
+def _is_monitor_create(url: object) -> bool:
+    path = str(url).split("?", 1)[0]
+    if path.endswith("/"):
+        path = path[:-1]
+    return path == "/v1/monitors" or path.endswith("/v1/monitors")
+
+
 def _open_client() -> AsyncClient:
-    return AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
+    return _ApiClient(transport=ASGITransport(app=app), base_url="http://test")
 
 
 def _ensure_postgres() -> None:

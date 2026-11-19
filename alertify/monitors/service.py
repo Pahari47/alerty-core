@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from alertify.badges import ensure_monitor_badge, ensure_tag_badges
 from alertify.db.models.enums import CheckType, KeywordNoMatch, MonitorStatus, ScheduleType
 from alertify.db.models.monitoring import Monitor, Project
-from alertify.monitors.errors import InvalidMonitor, MonitorNotFound, ProjectNotFound
+from alertify.monitors.errors import InvalidMonitor, MonitorNotFound, ProjectNotFound, SlugConflict
 from alertify.monitors.schedule import (
     CronSchedule,
     IntervalSchedule,
@@ -43,6 +43,8 @@ _TAG_LIMIT = 10
 _TAG_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _PING_TOKEN_ATTEMPTS = 4  # first insert, then up to 3 new tokens
 _PING_TOKEN_CONSTRAINT = "uq_monitors_ping_token"
+_SLUG_UNIQUE = "uq_monitors_workspace_id_slug"
+_PROJECT_REQUIRED = "A monitor must belong to a project"
 _SLUG_GRACE_SECONDS = 300
 _SLUG_MESSAGE = (
     "Slug must be 1 to 100 characters: lowercase letters, digits, underscores, and hyphens."
@@ -180,6 +182,38 @@ async def get_monitor(
     return monitor
 
 
+def require_assigned_project(project_id: uuid.UUID | None) -> uuid.UUID:
+    """A new monitor from the API has a project. Null is rejected."""
+    if project_id is None:
+        raise InvalidMonitor(_PROJECT_REQUIRED)
+    return project_id
+
+
+async def get_monitor_by_reference(
+    session: AsyncSession,
+    workspace_id: uuid.UUID,
+    reference: str,
+) -> Monitor:
+    """Resolve a monitor UUID or a ping token in this workspace.
+
+    A string that parses as a UUID is only an id lookup. Anything else is a
+    ping token lookup. A miss is the same error as a missing id. The token
+    is not logged.
+    """
+    monitor_id = _uuid_or_none(reference)
+    if monitor_id is not None:
+        return await get_monitor(session, workspace_id, monitor_id)
+    monitor = await session.scalar(
+        select(Monitor).where(
+            Monitor.workspace_id == workspace_id,
+            Monitor.ping_token == reference,
+        )
+    )
+    if monitor is None:
+        raise MonitorNotFound
+    return monitor
+
+
 async def list_monitors(
     session: AsyncSession,
     workspace_id: uuid.UUID,
@@ -223,17 +257,19 @@ async def update_monitor(
 ) -> Monitor:
     """Apply the fields that were sent. Omitted fields stay as they are.
 
-    ``project_id=None`` clears the project and the slug. Status is left
-    unchanged. A paused monitor keeps ``next_expected_at`` null when its
-    schedule or grace changes. A schedule is checked against the plan only
-    when the stored schedule changes. Saving tags creates a badge for each
-    tag that does not have one yet. Status is not changed and no event is
-    written here. An omitted ``only_post`` leaves the stored flag as it is.
-    An omitted ``description`` leaves the stored runbook. ``None`` or a blank
-    string clears it. The text is not logged. An omitted ``slug`` leaves the
-    stored slug. ``None`` clears it. A slug cannot be kept without a project.
-    An omitted keyword field leaves that stored value. A present list is
-    stored as given, including an empty string.
+    ``project_id=None`` is rejected. Moving to another project in the
+    workspace keeps the slug and the ping token. Status is left unchanged.
+    A paused monitor keeps ``next_expected_at`` null when its schedule or
+    grace changes. A schedule is checked against the plan only when the
+    stored schedule changes. Saving tags creates a badge for each tag that
+    does not have one yet. Status is not changed and no event is written
+    here. An omitted ``only_post`` leaves the stored flag as it is. An
+    omitted ``description`` leaves the stored runbook. ``None`` or a blank
+    string clears it. The text is not logged. An omitted ``slug`` leaves
+    the stored slug. Sending the stored slug, including null when it is
+    null, changes nothing. Any other slug value is rejected. An omitted
+    keyword field leaves that stored value. A present list is stored as
+    given, including an empty string.
     """
     monitor = await get_monitor(session, workspace_id, monitor_id)
     new_only_post = _UNSET if isinstance(only_post, _UnsetType) else _require_only_post(only_post)
@@ -268,8 +304,12 @@ async def update_monitor(
     new_tags = _UNSET if isinstance(tags, _UnsetType) else _normalize_tags(tags)
     new_schedule = _UNSET if schedule is _UNSET else _coerce_schedule(schedule)
     new_slug = _UNSET if isinstance(slug, _UnsetType) else _require_slug(slug)
-    if not isinstance(project_id, _UnsetType) and project_id is not None:
+    if not isinstance(project_id, _UnsetType):
+        if project_id is None:
+            raise InvalidMonitor(_PROJECT_REQUIRED)
         await _require_project(session, workspace_id, project_id)
+    if not isinstance(new_slug, _UnsetType) and new_slug != monitor.slug:
+        raise InvalidMonitor("Slug cannot be changed")
     if isinstance(new_schedule, (IntervalSchedule, CronSchedule)) and not _same_schedule(
         monitor, new_schedule
     ):
@@ -281,10 +321,6 @@ async def update_monitor(
         monitor.tags = new_tags
     if not isinstance(project_id, _UnsetType):
         monitor.project_id = project_id
-    if monitor.project_id is None:
-        monitor.slug = None
-    elif not isinstance(new_slug, _UnsetType):
-        monitor.slug = new_slug
     if isinstance(new_schedule, (IntervalSchedule, CronSchedule)):
         _apply_schedule(monitor, new_schedule)
     if isinstance(new_grace, int):
@@ -535,8 +571,11 @@ async def _insert_with_unique_token(session: AsyncSession, monitor: Monitor) -> 
             if monitor in session:
                 session.expunge(monitor)
             last_error = exc
+            constraint = _constraint_name(exc)
+            if constraint == _SLUG_UNIQUE:
+                raise SlugConflict from exc
             if (
-                _constraint_name(exc) != _PING_TOKEN_CONSTRAINT
+                constraint != _PING_TOKEN_CONSTRAINT
                 or attempt == _PING_TOKEN_ATTEMPTS - 1
             ):
                 raise
@@ -554,6 +593,15 @@ def _constraint_name(exc: IntegrityError) -> str | None:
             return str(name)
         orig = getattr(orig, "orig", None) or getattr(orig, "__cause__", None)
     text = str(exc.orig) if exc.orig is not None else str(exc)
+    if _SLUG_UNIQUE in text:
+        return _SLUG_UNIQUE
     if _PING_TOKEN_CONSTRAINT in text:
         return _PING_TOKEN_CONSTRAINT
     return None
+
+
+def _uuid_or_none(value: str) -> uuid.UUID | None:
+    try:
+        return uuid.UUID(value)
+    except (ValueError, AttributeError):
+        return None

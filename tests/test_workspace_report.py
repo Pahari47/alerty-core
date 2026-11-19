@@ -308,6 +308,7 @@ async def test_new_workspace_report_is_off_and_only_an_owner_can_change_it(
         "name": "Ada's workspace",
         "report": "off",
         "reminder": "off",
+        "ping_key": None,
     }
     assert await _state(workspace_id) == {
         "report": "off",

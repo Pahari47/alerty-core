@@ -21,3 +21,10 @@ class InvalidMonitor(Exception):
 
 class MonitorConflict(Exception):
     """Pause or resume does not apply to the monitor's current status."""
+
+
+class SlugConflict(Exception):
+    """This workspace already has a monitor with this slug."""
+
+    def __init__(self) -> None:
+        super().__init__("Slug already exists")

@@ -67,23 +67,11 @@ _SCHEDULE_SHAPE = (
 
 class Project(Base):
     __tablename__ = "projects"
-    __table_args__ = (
-        not_blank("name", "name_not_blank"),
-        CheckConstraint(
-            "ping_key = btrim(ping_key) AND char_length(ping_key) >= 32",
-            name="ping_key_secret",
-        ),
-    )
+    __table_args__ = (not_blank("name", "name_not_blank"),)
 
     id: Mapped[uuid.UUID] = uuid_pk()
     workspace_id: Mapped[uuid.UUID] = workspace_fk()
     name: Mapped[str] = mapped_column(String(200), nullable=False)
-    ping_key: Mapped[str] = mapped_column(
-        String(128),
-        nullable=False,
-        unique=True,
-        comment="Random secret for slug ping URLs. Not a monitor ping token or a badge token.",
-    )
     created_at: Mapped[datetime] = created_at_column()
     updated_at: Mapped[datetime] = updated_at_column()
 
@@ -138,6 +126,13 @@ class Monitor(Base):
             "ix_monitors_due",
             "next_expected_at",
             postgresql_where=text(f"status IN ({_DUE_STATUSES})"),
+        ),
+        Index(
+            "uq_monitors_workspace_id_slug",
+            "workspace_id",
+            "slug",
+            unique=True,
+            postgresql_where=text("slug IS NOT NULL"),
         ),
     )
 
@@ -235,7 +230,7 @@ class Monitor(Base):
     slug: Mapped[str | None] = mapped_column(
         String(100),
         nullable=True,
-        comment="Optional name in the project slug ping URL. Null when the monitor has no slug.",
+        comment="Optional slug, unique in the workspace when set. Null when the monitor has no slug.",
     )
     ping_token: Mapped[str] = mapped_column(
         String(128),

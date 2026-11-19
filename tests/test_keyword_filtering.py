@@ -406,6 +406,8 @@ async def test_slug_post_uses_the_same_keywords(
     ingest: AsyncClient,
 ) -> None:
     await _signup(client, "keyword-slug@example.com")
+    generated = await client.post("/v1/workspace/ping-key")
+    assert generated.status_code == 201
     project = await client.post("/v1/projects", json={"name": "Ops"})
     assert project.status_code == 201
     project_body = project.json()
@@ -415,7 +417,7 @@ async def test_slug_post_uses_the_same_keywords(
         slug="nightly",
         **_FILTERED,
     )
-    key = str(project_body["ping_key"])
+    key = str(generated.json()["ping_key"])
     monitor_id = created["id"]
 
     success = await ingest.post(f"/ping/{key}/nightly", content=b"Backup successful")
