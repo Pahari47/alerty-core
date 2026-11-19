@@ -341,6 +341,7 @@ async def test_read_only_key_cannot_create_or_change(
         ("PATCH", f"/v1/monitors/{monitor_id}", {"name": "Renamed"}),
         ("POST", f"/v1/monitors/{monitor_id}/pause", None),
         ("POST", f"/v1/monitors/{monitor_id}/resume", None),
+        ("POST", f"/v1/monitors/{monitor_id}/test", None),
         ("PUT", f"/v1/monitors/{monitor_id}/channels", {"channel_ids": []}),
         ("PUT", f"/v1/monitors/{monitor_id}/groups", {"group_ids": []}),
         (

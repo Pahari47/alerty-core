@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from alertify.auth.service import AuthContext
 from alertify.badges import links_for_monitors
+from alertify.db.models.enums import PingKind
 from alertify.db.models.identity import Workspace
 from alertify.db.models.monitoring import Monitor
 from alertify.incidents import list_incidents
@@ -26,6 +27,7 @@ from alertify.monitors import (
     clone_monitor,
     create_monitor,
     delete_monitor,
+    get_monitor,
     get_monitor_by_reference,
     group_ids_by_monitor,
     list_monitor_channel_ids,
@@ -39,7 +41,7 @@ from alertify.monitors import (
     running_by_monitor,
     update_monitor,
 )
-from alertify.pings import list_pings
+from alertify.pings import PingNotFound, list_pings, record_ping
 from alertify.plans import PlanLimit
 from services.api.deps import get_session, get_workspace_context, require_write
 from services.api.monitor_schemas import (
@@ -57,6 +59,8 @@ from services.api.monitor_schemas import (
 )
 
 router = APIRouter(prefix="/v1/monitors", tags=["monitors"])
+
+_TEST_PING_BODY = "Alerty test ping."
 
 _DOMAIN_ERRORS = (
     ScheduleError,
@@ -280,6 +284,47 @@ async def pause_monitor_route(
             monitor_id,
             now=now,
         )
+    except _DOMAIN_ERRORS as exc:
+        _raise_domain(exc)
+    response = await _monitor_response(
+        session,
+        context.workspace.id,
+        monitor,
+        now,
+        reveal_secrets=True,
+    )
+    await session.commit()
+    return response
+
+
+@router.post("/{monitor_id}/test", response_model=MonitorResponse)
+async def test_ping_route(
+    monitor_id: UUID,
+    context: AuthContext = Depends(require_write),
+    session: AsyncSession = Depends(get_session),
+) -> MonitorResponse:
+    """Record one POST success check-in through the function ingest uses.
+
+    There is no request body. Keyword classification is skipped for this
+    call, so the ping stays a success. The token and the stored body are
+    not logged.
+    """
+    now = datetime.now(timezone.utc)
+    try:
+        monitor = await get_monitor(session, context.workspace.id, monitor_id)
+        monitor = await record_ping(
+            session,
+            monitor.ping_token,
+            PingKind.SUCCESS,
+            now,
+            body=_TEST_PING_BODY,
+            rid=None,
+            exit_code=None,
+            method="POST",
+            classify=False,
+        )
+    except PingNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
     response = await _monitor_response(

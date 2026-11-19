@@ -45,6 +45,7 @@ async def record_ping(
     rid: uuid.UUID | None = None,
     exit_code: int | None = None,
     method: str = "POST",
+    classify: bool = True,
 ) -> Monitor:
     """Insert one ping for this token and apply the single matching rule.
 
@@ -68,6 +69,10 @@ async def record_ping(
     exit-code pings keep the kind the route already chose. Filtering off
     leaves that POST as success, including when keyword lists are stored.
 
+    ``classify`` defaults to true, which is what ingest uses. False keeps the
+    kind this call already chose and still stores the body. A kept success
+    still runs the success rule. The body is not logged.
+
     ``method`` is the HTTP method. Callers that are not HTTP pass the default
     POST, which records. The token is resolved before ``only_post`` is read.
     When that flag is true, anything other than POST raises ``OnlyPost`` and
@@ -78,6 +83,7 @@ async def record_ping(
     run_id = _require_rid(rid)
     code = _require_exit_code(exit_code, ping_kind)
     http_method = _require_method(method)
+    apply_keywords = _require_classify(classify)
     monitor = await _lock_by_token(session, token)
     await _record_locked(
         session,
@@ -88,6 +94,7 @@ async def record_ping(
         rid=run_id,
         exit_code=code,
         method=http_method,
+        classify=apply_keywords,
     )
     return monitor
 
@@ -272,6 +279,13 @@ def _require_method(method: str) -> str:
     return method.strip().upper()
 
 
+def _require_classify(classify: bool) -> bool:
+    """True classifies a filtered success. False keeps the kind already chosen."""
+    if type(classify) is not bool:
+        raise ValueError("classify must be true or false")
+    return classify
+
+
 def _require_rid(rid: uuid.UUID | None) -> uuid.UUID | None:
     if rid is None:
         return None
@@ -350,12 +364,20 @@ async def _record_locked(
     rid: uuid.UUID | None,
     exit_code: int | None,
     method: str,
+    classify: bool = True,
 ) -> None:
     """Insert the ping and apply its rule. ``monitor`` is already the target row."""
     if monitor.only_post and method != "POST":
         raise OnlyPost
     stored_body = _clean_body(body)
-    recorded = _filtered_kind(monitor, kind, method, exit_code, stored_body)
+    recorded = _filtered_kind(
+        monitor,
+        kind,
+        method,
+        exit_code,
+        stored_body,
+        classify=classify,
+    )
     duration_ms = None
     if recorded in _COMPLETIONS:
         duration_ms = await _paired_duration(session, monitor, rid, moment)
@@ -391,13 +413,18 @@ def _filtered_kind(
     method: str,
     exit_code: int | None,
     stored_body: str | None,
+    *,
+    classify: bool = True,
 ) -> PingKind:
     """Keep the route kind unless this POST of the success URL is filtered.
 
     Filtering applies only when it is on, the method is POST, the route kind
     is success, and there is no exit code. GET and HEAD stay success. Start,
     fail, log, and an exit-code ping keep the kind the route already chose.
+    ``classify`` false keeps that kind and does not read the keyword lists.
     """
+    if not classify:
+        return kind
     if (
         kind == PingKind.SUCCESS
         and exit_code is None

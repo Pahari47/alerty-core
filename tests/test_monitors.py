@@ -1,4 +1,4 @@
-"""Monitor CRUD, clone, pause, and resume."""
+"""Monitor CRUD, clone, pause, resume, and dashboard test ping."""
 
 from __future__ import annotations
 
@@ -16,10 +16,11 @@ from sqlalchemy import func, select
 from alertify.auth.service import signup
 from alertify.config import settings
 from alertify.db.models.delivery import Channel, Event
+from alertify.db.models.enums import PingKind
 from alertify.db.models.monitoring import Incident, Monitor, Ping
 from alertify.db.session import session_factory
 from alertify.monitors import create_monitor, pause_monitor, resume_monitor, update_monitor
-from alertify.pings import PingRateLimiter
+from alertify.pings import PingRateLimiter, record_ping
 from services.ingest.main import app as ingest_app
 from tests.conftest import _open_client
 from tests.test_plan_limits import _changed_plan
@@ -135,6 +136,27 @@ async def _events(monitor_id: uuid.UUID) -> list[dict[str, object]]:
                 "type": row.type,
                 "payload": dict(row.payload),
                 "processed_at": row.processed_at,
+                "workspace_id": row.workspace_id,
+            }
+            for row in rows
+        ]
+
+
+async def _stored_pings(monitor_id: uuid.UUID) -> list[dict[str, object]]:
+    async with session_factory() as session:
+        rows = (
+            await session.scalars(
+                select(Ping)
+                .where(Ping.monitor_id == monitor_id)
+                .order_by(Ping.received_at, Ping.id)
+            )
+        ).all()
+        return [
+            {
+                "kind": row.kind,
+                "body": row.body,
+                "rid": row.rid,
+                "exit_code": row.exit_code,
                 "workspace_id": row.workspace_id,
             }
             for row in rows
@@ -444,6 +466,7 @@ async def test_other_workspace_monitor_is_not_found(client: AsyncClient) -> None
             ("post", f"/v1/monitors/{monitor_id}/clone", {}),
             ("post", f"/v1/monitors/{monitor_id}/pause", {}),
             ("post", f"/v1/monitors/{monitor_id}/resume", {}),
+            ("post", f"/v1/monitors/{monitor_id}/test", {}),
             ("put", f"/v1/monitors/{monitor_id}/channels", {"json": {"channel_ids": []}}),
         ):
             response = await client.request(method, path, **kwargs)
@@ -1807,3 +1830,246 @@ async def test_clone_unknown_monitor_is_not_found(client: AsyncClient) -> None:
     fetched = await client.get(f"/v1/monitors/{before['id']}")
     assert fetched.status_code == 200
     assert fetched.json() == before
+
+
+_READ_ONLY = "This API key is read-only."
+_TEST_PING_BODY = "Alerty test ping."
+_FILTERED = {
+    "keyword_filtering": True,
+    "failure_keywords": "disk full",
+    "success_keywords": "Backup successful",
+    "start_keywords": "run started",
+}
+
+
+async def test_test_ping_marks_a_new_monitor_up(
+    client: AsyncClient,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ada = await _signup(client, email="test-ping-up@example.com")
+    created = await client.post("/v1/monitors", json=_body(name="Nightly backup"))
+    assert created.status_code == 201
+    created_body = created.json()
+    monitor_id = uuid.UUID(created_body["id"])
+    assert created_body["status"] == "new"
+    assert created_body["last_ping_at"] is None
+    assert await _count(Ping) == 0
+
+    with caplog.at_level(logging.DEBUG):
+        tested = await client.post(f"/v1/monitors/{monitor_id}/test")
+    assert tested.status_code == 200
+    body = tested.json()
+    _assert_monitor_body(body)
+    assert body["id"] == str(monitor_id)
+    assert body["status"] == "up"
+    assert body["running"] is False
+    assert body["last_ping_at"] is not None
+    assert body["next_expected_at"] is not None
+    assert body["ping_token"] == created_body["ping_token"]
+    assert body["ping_url"] == created_body["ping_url"]
+    assert created_body["ping_token"] not in caplog.text
+    assert body["ping_url"] not in caplog.text
+    assert _TEST_PING_BODY not in caplog.text
+
+    pings = await _stored_pings(monitor_id)
+    assert len(pings) == 1
+    assert pings[0]["kind"] == "success"
+    assert pings[0]["body"] == _TEST_PING_BODY
+    assert pings[0]["rid"] is None
+    assert pings[0]["exit_code"] is None
+    assert pings[0]["workspace_id"] == uuid.UUID(str(ada["workspace"]["id"]))
+    listed = await client.get(f"/v1/monitors/{monitor_id}/pings")
+    assert listed.status_code == 200
+    assert listed.json()[0]["kind"] == "success"
+    assert listed.json()[0]["body"] == _TEST_PING_BODY
+    assert listed.json()[0]["exit_code"] is None
+    events = await _events(monitor_id)
+    assert [event["type"] for event in events] == ["ping.received"]
+    assert events[0]["processed_at"] is not None
+
+
+async def test_test_ping_records_when_only_post_is_true(client: AsyncClient) -> None:
+    await _signup(client, email="test-ping-post@example.com")
+    created = await client.post("/v1/monitors", json=_body(name="Strict", only_post=True))
+    assert created.status_code == 201
+    monitor_id = uuid.UUID(created.json()["id"])
+    assert created.json()["only_post"] is True
+
+    tested = await client.post(f"/v1/monitors/{monitor_id}/test")
+    assert tested.status_code == 200
+    body = tested.json()
+    _assert_monitor_body(body)
+    assert body["only_post"] is True
+    assert body["status"] == "up"
+    assert body["last_ping_at"] is not None
+    pings = await _stored_pings(monitor_id)
+    assert len(pings) == 1
+    assert pings[0]["kind"] == "success"
+    assert pings[0]["body"] == _TEST_PING_BODY
+
+
+async def test_test_ping_leaves_a_paused_monitor_paused(client: AsyncClient) -> None:
+    await _signup(client, email="test-ping-paused@example.com")
+    created = await client.post("/v1/monitors", json=_body(name="Paused"))
+    assert created.status_code == 201
+    monitor_id = uuid.UUID(created.json()["id"])
+    paused = await client.post(f"/v1/monitors/{monitor_id}/pause")
+    assert paused.status_code == 200
+    assert paused.json()["status"] == "paused"
+    assert paused.json()["last_ping_at"] is None
+    assert paused.json()["next_expected_at"] is None
+
+    tested = await client.post(f"/v1/monitors/{monitor_id}/test")
+    assert tested.status_code == 200
+    body = tested.json()
+    _assert_monitor_body(body)
+    assert body["status"] == "paused"
+    assert body["last_ping_at"] is not None
+    assert body["next_expected_at"] is None
+    assert body["running"] is False
+    pings = await _stored_pings(monitor_id)
+    assert len(pings) == 1
+    assert pings[0]["kind"] == "success"
+    assert pings[0]["body"] == _TEST_PING_BODY
+    assert [event["type"] for event in await _events(monitor_id)] == ["monitor.paused"]
+
+
+async def test_test_ping_recovers_a_down_monitor(client: AsyncClient) -> None:
+    await _signup(client, email="test-ping-recover@example.com")
+    created = await client.post("/v1/monitors", json=_body(name="Down"))
+    assert created.status_code == 201
+    monitor_id = uuid.UUID(created.json()["id"])
+    failed_at = datetime(2026, 3, 13, 14, 0, tzinfo=UTC)
+    async with session_factory() as session:
+        monitor = await session.get(Monitor, monitor_id)
+        assert monitor is not None
+        await record_ping(session, monitor.ping_token, PingKind.FAIL, failed_at)
+        await session.commit()
+    down = await client.get(f"/v1/monitors/{monitor_id}")
+    assert down.status_code == 200
+    assert down.json()["status"] == "down"
+
+    tested = await client.post(f"/v1/monitors/{monitor_id}/test")
+    assert tested.status_code == 200
+    body = tested.json()
+    _assert_monitor_body(body)
+    assert body["status"] == "up"
+    assert body["last_ping_at"] is not None
+    assert body["ping_url"] == created.json()["ping_url"]
+    history = await client.get(f"/v1/monitors/{monitor_id}/incidents")
+    assert history.status_code == 200
+    incidents = history.json()["incidents"]
+    assert len(incidents) == 1
+    assert incidents[0]["resolved_at"] is not None
+    events = await _events(monitor_id)
+    assert [event["type"] for event in events] == ["monitor.down", "monitor.recovered"]
+    assert events[1]["payload"] == {"from_status": "down", "body": _TEST_PING_BODY}
+    assert events[1]["processed_at"] is None
+    pings = await _stored_pings(monitor_id)
+    assert [row["kind"] for row in pings] == ["fail", "success"]
+    assert pings[1]["body"] == _TEST_PING_BODY
+    assert pings[1]["rid"] is None
+    assert pings[1]["exit_code"] is None
+
+
+async def test_test_ping_keyword_no_match_failure_stays_success(client: AsyncClient) -> None:
+    await _signup(client, email="test-ping-fail@example.com")
+    created = await client.post(
+        "/v1/monitors",
+        json=_body(name="Filtered", **_FILTERED, keyword_no_match="failure"),
+    )
+    assert created.status_code == 201
+    monitor_id = uuid.UUID(created.json()["id"])
+    assert created.json()["status"] == "new"
+    assert created.json()["last_ping_at"] is None
+    assert created.json()["keyword_filtering"] is True
+    assert created.json()["keyword_no_match"] == "failure"
+
+    tested = await client.post(f"/v1/monitors/{monitor_id}/test")
+    assert tested.status_code == 200
+    body = tested.json()
+    assert body["status"] == "up"
+    assert body["last_ping_at"] is not None
+    assert body["next_expected_at"] is not None
+    pings = await _stored_pings(monitor_id)
+    assert len(pings) == 1
+    assert pings[0]["kind"] == "success"
+    assert pings[0]["body"] == _TEST_PING_BODY
+    history = await client.get(f"/v1/monitors/{monitor_id}/incidents")
+    assert history.json()["incidents"] == []
+    assert [event["type"] for event in await _events(monitor_id)] == ["ping.received"]
+
+
+async def test_test_ping_keyword_no_match_ignore_stays_success(client: AsyncClient) -> None:
+    await _signup(client, email="test-ping-ignore@example.com")
+    created = await client.post(
+        "/v1/monitors",
+        json=_body(name="Quiet", **_FILTERED, keyword_no_match="ignore"),
+    )
+    assert created.status_code == 201
+    monitor_id = uuid.UUID(created.json()["id"])
+    before = created.json()
+    assert before["status"] == "new"
+    assert before["last_ping_at"] is None
+    assert before["keyword_filtering"] is True
+    assert before["keyword_no_match"] == "ignore"
+
+    tested = await client.post(f"/v1/monitors/{monitor_id}/test")
+    assert tested.status_code == 200
+    body = tested.json()
+    assert body["status"] == "up"
+    assert body["last_ping_at"] is not None
+    assert body["next_expected_at"] is not None
+    assert body["last_ping_at"] != before["last_ping_at"]
+    pings = await _stored_pings(monitor_id)
+    assert len(pings) == 1
+    assert pings[0]["kind"] == "success"
+    assert pings[0]["body"] == _TEST_PING_BODY
+    history = await client.get(f"/v1/monitors/{monitor_id}/incidents")
+    assert history.json()["incidents"] == []
+    assert [event["type"] for event in await _events(monitor_id)] == ["ping.received"]
+
+
+async def test_test_ping_other_workspace_stores_nothing(client: AsyncClient) -> None:
+    await _signup(client, email="test-ping-ada@example.com")
+    async with _open_client() as other:
+        await _signup(other, name="Bea", email="test-ping-bea@example.com")
+        created = await other.post("/v1/monitors", json=_body(name="Theirs"))
+        assert created.status_code == 201
+        monitor_id = created.json()["id"]
+        assert await _count(Ping) == 0
+
+        missing = await client.post(f"/v1/monitors/{monitor_id}/test")
+        assert missing.status_code == 404
+        assert missing.json() == {"detail": "Monitor not found"}
+        assert await _count(Ping) == 0
+
+        still = await other.get(f"/v1/monitors/{monitor_id}")
+        assert still.status_code == 200
+        assert still.json()["status"] == "new"
+        assert still.json()["last_ping_at"] is None
+        assert still.json()["name"] == "Theirs"
+
+
+async def test_test_ping_read_only_key_stores_nothing(client: AsyncClient) -> None:
+    await _signup(client, email="test-ping-read@example.com")
+    created = await client.post("/v1/monitors", json=_body(name="Keep"))
+    assert created.status_code == 201
+    monitor_id = created.json()["id"]
+    key = await client.post("/v1/api-keys", json={"name": "Reader", "access": "read"})
+    assert key.status_code == 201
+    headers = {"Authorization": f"Bearer {key.json()['key']}"}
+    assert await _count(Ping) == 0
+
+    async with _open_client() as bearer:
+        rejected = await bearer.post(f"/v1/monitors/{monitor_id}/test", headers=headers)
+    assert rejected.status_code == 403
+    assert rejected.json() == {"detail": _READ_ONLY}
+    assert isinstance(rejected.json()["detail"], str)
+    assert await _count(Ping) == 0
+
+    still = await client.get(f"/v1/monitors/{monitor_id}")
+    assert still.status_code == 200
+    assert still.json()["status"] == "new"
+    assert still.json()["last_ping_at"] is None
+    assert still.json()["ping_url"] == created.json()["ping_url"]

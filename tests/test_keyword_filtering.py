@@ -207,6 +207,28 @@ async def test_success_and_failure_keywords_with_no_match_failure(
     assert pings[2]["body"] == "Backup successful"
 
 
+async def test_ingest_post_with_no_keyword_match_is_a_failure(
+    client: AsyncClient,
+    ingest: AsyncClient,
+) -> None:
+    await _signup(client, "keyword-nomatch-fail@example.com")
+    created = await _open_monitor(client, **_FILTERED)
+    token = str(created["ping_token"])
+    monitor_id = created["id"]
+
+    missed = await ingest.post(f"/ping/{token}", content=b"nothing here")
+    assert missed.status_code == 200
+    down = await _monitor(client, monitor_id)
+    assert down["status"] == "down"
+    assert down["last_ping_at"] is None
+    pings = await _pings(client, monitor_id)
+    assert pings[0]["kind"] == "fail"
+    assert pings[0]["body"] == "nothing here"
+    incidents = await _incidents(client, monitor_id)
+    assert len(incidents) == 1
+    assert incidents[0]["resolved_at"] is None
+
+
 async def test_no_match_ignore_leaves_status_and_an_open_start(
     client: AsyncClient,
     ingest: AsyncClient,
