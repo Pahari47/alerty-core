@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import socket
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -36,6 +37,31 @@ def test_workspace_name_is_cut_to_200_characters() -> None:
     assert stored == ("A" * 188) + "'s workspace"
     assert len(stored) == 200
     assert workspace_name_for("A" * 189) == ("A" * 188) + "'s workspace"
+
+
+def test_google_certificate_lookup_uses_ipv4(monkeypatch: pytest.MonkeyPatch) -> None:
+    families: list[int] = []
+
+    def capture(host, port, family=0, type=0, proto=0, flags=0):
+        families.append(family)
+        return []
+
+    monkeypatch.setattr("alertify.auth.google._original_getaddrinfo", capture)
+
+    def fake_verify(token, request, audience=None, clock_skew_in_seconds=0):
+        socket.getaddrinfo("www.googleapis.com", 443)
+        return {
+            "iss": "https://accounts.google.com",
+            "aud": audience,
+            "sub": "sub-1",
+            "email": "ada@example.com",
+            "email_verified": True,
+        }
+
+    monkeypatch.setattr("alertify.auth.google.id_token.verify_oauth2_token", fake_verify)
+    verify_google_id_token("token", "client-id")
+    socket.getaddrinfo("www.googleapis.com", 443)
+    assert families == [socket.AF_INET, 0]
 
 
 def test_google_token_verification_does_not_call_google(monkeypatch: pytest.MonkeyPatch) -> None:
