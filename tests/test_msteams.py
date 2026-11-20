@@ -333,13 +333,10 @@ async def test_plan_without_msteams_rejects_create(client: AsyncClient) -> None:
         assert calls == [uuid.UUID(channel_id)]
 
 
-async def test_free_plan_includes_msteams_after_upgrade() -> None:
+async def test_free_plan_excludes_msteams() -> None:
     async with session_factory() as session:
         plans = list(await session.scalars(select(Plan)))
-        stored = [(plan.code, list(plan.allowed_channels)) for plan in plans]
-    assert stored
-    free = [channels for code, channels in stored if code == "free"]
-    assert free == [["email", "slack", "telegram", "webhook", "discord", "ntfy", "pagerduty", "msteams", "apprise"]]
-    for code, channels in stored:
-        if code != "free":
-            assert "msteams" not in channels
+        stored = {plan.code: list(plan.allowed_channels) for plan in plans}
+    assert "msteams" not in stored["free"]
+    assert "msteams" in stored["pro"]
+    assert "msteams" in stored["agency"]

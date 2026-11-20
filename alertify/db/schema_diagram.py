@@ -44,6 +44,8 @@ _TABLE_ORDER = (
     "notifications",
     "notification_attempts",
     "badges",
+    "subscriptions",
+    "billing_events",
 )
 
 

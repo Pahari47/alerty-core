@@ -423,13 +423,10 @@ async def test_plan_without_pagerduty_rejects_create(client: AsyncClient) -> Non
         assert calls == [uuid.UUID(channel_id)]
 
 
-async def test_free_plan_includes_pagerduty_after_upgrade() -> None:
+async def test_free_plan_excludes_pagerduty() -> None:
     async with session_factory() as session:
         plans = list(await session.scalars(select(Plan)))
-        stored = [(plan.code, list(plan.allowed_channels)) for plan in plans]
-    assert stored
-    free = [channels for code, channels in stored if code == "free"]
-    assert free == [["email", "slack", "telegram", "webhook", "discord", "ntfy", "pagerduty", "msteams", "apprise"]]
-    for code, channels in stored:
-        if code != "free":
-            assert "pagerduty" not in channels
+        stored = {plan.code: list(plan.allowed_channels) for plan in plans}
+    assert "pagerduty" not in stored["free"]
+    assert "pagerduty" in stored["pro"]
+    assert "pagerduty" in stored["agency"]

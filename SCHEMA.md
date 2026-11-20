@@ -48,6 +48,7 @@ erDiagram
     workspaces ||--o{ badges : workspace_id
     monitors |o--o{ badges : monitor_id
     projects |o--o{ badges : project_id
+    workspaces ||--o{ subscriptions : workspace_id
 
     plans {
         uuid id PK
@@ -268,6 +269,26 @@ erDiagram
         timestamptz created_at
         timestamptz updated_at
     }
+    subscriptions {
+        uuid id PK
+        uuid workspace_id FK UK
+        text dodo_customer_id "nullable"
+        text dodo_subscription_id UK "nullable"
+        text dodo_product_id "nullable"
+        text status "nullable"
+        text interval "nullable"
+        bool cancel_at_period_end
+        timestamptz current_period_ends_at "nullable"
+        timestamptz created_at
+        timestamptz updated_at
+    }
+    billing_events {
+        uuid id PK
+        text webhook_id UK
+        text event_type
+        uuid workspace_id "nullable"
+        timestamptz created_at
+    }
 ```
 
 ## Indexes
@@ -348,3 +369,8 @@ erDiagram
 | badges | `uq_badges_monitor_id` | monitor_id | unique, partial: monitor_id IS NOT NULL |
 | badges | `uq_badges_project_id` | project_id | unique, partial: project_id IS NOT NULL |
 | badges | `uq_badges_workspace_id_tag` | workspace_id, tag | unique, partial: tag IS NOT NULL |
+| subscriptions | `pk_subscriptions` | id | primary key |
+| subscriptions | `uq_subscriptions_dodo_subscription_id` | dodo_subscription_id | unique |
+| subscriptions | `uq_subscriptions_workspace_id` | workspace_id | unique |
+| billing_events | `pk_billing_events` | id | primary key |
+| billing_events | `uq_billing_events_webhook_id` | webhook_id | unique |

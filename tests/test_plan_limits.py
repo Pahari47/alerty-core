@@ -189,7 +189,7 @@ async def test_channel_type_limit_follows_the_plan_row(client: AsyncClient) -> N
 
 async def test_ping_history_is_filtered_and_not_deleted(client: AsyncClient) -> None:
     signed_up = await _signup(client)
-    assert (await _plan_values())["history_retention_days"] == 30
+    assert (await _plan_values())["history_retention_days"] == 14
     created = await client.post("/v1/monitors", json=_monitor())
     assert created.status_code == 201
     monitor_id = uuid.UUID(created.json()["id"])

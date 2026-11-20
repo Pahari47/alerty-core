@@ -51,7 +51,6 @@ _WITHOUT_APPRISE = [
     "pagerduty",
     "msteams",
 ]
-_FREE = [*_WITHOUT_APPRISE, "apprise"]
 _NOTIFY_FAILED = "Apprise notification failed"
 
 
@@ -357,13 +356,10 @@ async def test_plan_without_apprise_rejects_create(client: AsyncClient) -> None:
         assert await _count_channels() == before
 
 
-async def test_free_plan_includes_apprise_after_upgrade() -> None:
+async def test_free_plan_excludes_apprise() -> None:
     async with session_factory() as session:
         plans = list(await session.scalars(select(Plan)))
-        stored = [(plan.code, list(plan.allowed_channels)) for plan in plans]
-    assert stored
-    free = [channels for code, channels in stored if code == "free"]
-    assert free == [_FREE]
-    for code, channels in stored:
-        if code != "free":
-            assert "apprise" not in channels
+        stored = {plan.code: list(plan.allowed_channels) for plan in plans}
+    assert "apprise" not in stored["free"]
+    assert "apprise" in stored["pro"]
+    assert "apprise" in stored["agency"]
