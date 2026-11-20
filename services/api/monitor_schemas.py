@@ -104,6 +104,17 @@ class MonitorUpdateRequest(BaseModel):
         return _clean_slug(value)
 
 
+class MonitorCloneRequest(BaseModel):
+    """Empty object and a null slug both leave the copy without a slug."""
+
+    slug: str | None = None
+
+    @field_validator("slug")
+    @classmethod
+    def _slug(cls, value: str | None) -> str | None:
+        return _clean_slug(value)
+
+
 class MonitorChannelsRequest(BaseModel):
     channel_ids: list[uuid.UUID]
 
@@ -191,8 +202,9 @@ def to_monitor_response(
 
     ``group_ids`` is the attached groups, ordered by the caller. ``running``
     is supplied by the caller. It is not a column on the monitor.
-    ``slug_ping_url`` is null when the monitor has no slug. ``ping_key`` is
-    not logged. A read-only caller leaves out the ping URL fields.
+    ``slug_ping_url`` is null when the monitor has no slug or the workspace
+    has no ping key. ``ping_key`` is the workspace secret and is not logged.
+    A read-only caller leaves out the ping URL fields.
     ``channel_ids`` stays the explicit stored ids.
     """
     stored = list(channel_ids) if monitor.channels_customized else []
@@ -304,7 +316,7 @@ def ping_url_for(token: str) -> str:
 
 
 def slug_ping_url_for(ping_key: str, slug: str) -> str:
-    """Join the ping base, the project ping key, and the slug."""
+    """Join the ping base, the workspace ping key, and the slug."""
     return f"{_ping_base()}/{ping_key}/{slug}"
 
 

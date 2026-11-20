@@ -213,6 +213,7 @@ async def test_get_and_patch_reminder(client: AsyncClient) -> None:
         "name": "Ada's workspace",
         "report": "off",
         "reminder": "off",
+        "ping_key": None,
     }
 
     fetched = await client.get("/v1/workspace")
@@ -230,7 +231,7 @@ async def test_get_and_patch_reminder(client: AsyncClient) -> None:
     hourly = await client.patch("/v1/workspace", json={"reminder": "hourly"})
     after = datetime.now(UTC)
     assert hourly.status_code == 200
-    assert set(hourly.json()) == {"id", "name", "report", "reminder"}
+    assert set(hourly.json()) == {"id", "name", "report", "reminder", "ping_key"}
     assert hourly.json() == shape | {"reminder": "hourly"}
     enabled_at = (await _state(workspace_id))["reminder_enabled_at"]
     assert isinstance(enabled_at, datetime)

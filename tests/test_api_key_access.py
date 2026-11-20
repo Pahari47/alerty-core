@@ -122,11 +122,14 @@ async def test_read_only_key_lists_monitors_and_incidents_without_ping_url(
     client: AsyncClient,
 ) -> None:
     await _signup(client)
+    generated = await client.post("/v1/workspace/ping-key")
+    assert generated.status_code == 201
+    ping_key = generated.json()["ping_key"]
+    assert isinstance(ping_key, str)
     project = await client.post("/v1/projects", json={"name": "Ops"})
     assert project.status_code == 201
     project_body = project.json()
-    ping_key = project_body["ping_key"]
-    assert isinstance(ping_key, str)
+    assert "ping_key" not in project_body
 
     slugged = await client.post(
         "/v1/monitors",
@@ -147,7 +150,7 @@ async def test_read_only_key_lists_monitors_and_incidents_without_ping_url(
     assert slug_ping_url == f"{_ping_base()}/{ping_key}/nightly"
     assert bare_body["slug"] is None
     assert bare_body["description"] is None
-    assert bare_body["project_id"] is None
+    assert bare_body["project_id"] is not None
     assert bare_body["last_ping_at"] is None
 
     channel = await client.post(
@@ -199,7 +202,7 @@ async def test_read_only_key_lists_monitors_and_incidents_without_ping_url(
             {"tag": "db", "badge_url": nightly["tag_badges"][0]["badge_url"]}
         ]
         assert plain["slug"] is None
-        assert plain["project_id"] is None
+        assert plain["project_id"] == bare_body["project_id"]
         assert plain["description"] is None
         assert plain["keyword_filtering"] is False
         assert plain["failure_keywords"] == ""
@@ -218,15 +221,18 @@ async def test_read_only_key_lists_monitors_and_incidents_without_ping_url(
 
         projects = await bearer.get("/v1/projects", headers=headers)
         assert projects.status_code == 200
-        assert set(projects.json()[0]) == _PROJECT_PUBLIC
-        assert projects.json()[0]["name"] == "Ops"
-        assert projects.json()[0]["badge_url"].endswith(projects.json()[0]["badge_token"])
+        ops = next(row for row in projects.json() if row["name"] == "Ops")
+        assert set(ops) == _PROJECT_PUBLIC
+        assert ops["badge_url"].endswith(ops["badge_token"])
+        assert all(set(row) == _PROJECT_PUBLIC for row in projects.json())
         _assert_no_ping(projects.text, ping_key)
 
         workspace = await bearer.get("/v1/workspace", headers=headers)
         assert workspace.status_code == 200
         assert workspace.json()["report"] == "off"
         assert workspace.json()["reminder"] == "off"
+        assert "ping_key" not in workspace.json()
+        assert ping_key not in workspace.text
 
         channels = await bearer.get("/v1/channels", headers=headers)
         assert channels.status_code == 200
@@ -279,8 +285,10 @@ async def test_read_only_key_lists_monitors_and_incidents_without_ping_url(
     assert session_monitor.json()["ping_url"] == ping_url
     assert session_monitor.json()["ping_token"] == ping_token
     assert session_monitor.json()["slug_ping_url"] == slug_ping_url
+    session_workspace = await client.get("/v1/workspace")
+    assert session_workspace.json()["ping_key"] == ping_key
     session_projects = await client.get("/v1/projects")
-    assert session_projects.json()[0]["ping_key"] == ping_key
+    assert all("ping_key" not in row for row in session_projects.json())
 
 
 async def test_read_only_key_cannot_create_or_change(
@@ -333,6 +341,7 @@ async def test_read_only_key_cannot_create_or_change(
         ("PATCH", f"/v1/monitors/{monitor_id}", {"name": "Renamed"}),
         ("POST", f"/v1/monitors/{monitor_id}/pause", None),
         ("POST", f"/v1/monitors/{monitor_id}/resume", None),
+        ("POST", f"/v1/monitors/{monitor_id}/test", None),
         ("PUT", f"/v1/monitors/{monitor_id}/channels", {"channel_ids": []}),
         ("PUT", f"/v1/monitors/{monitor_id}/groups", {"group_ids": []}),
         (
@@ -358,6 +367,8 @@ async def test_read_only_key_cannot_create_or_change(
         ("GET", "/v1/api-keys", None),
         ("POST", f"/v1/api-keys/{key_id}/revoke", None),
         ("PATCH", "/v1/workspace", {"report": "weekly"}),
+        ("POST", "/v1/workspace/ping-key", None),
+        ("POST", "/v1/workspace/ping-key/regenerate", None),
     ]
     async with _open_client() as bearer:
         for method, path, body in calls:
@@ -380,6 +391,7 @@ async def test_read_only_key_cannot_create_or_change(
     assert await _column(Channel, channel_id, "updated_at") == before["channel_updated_at"]
     assert await _column(ApiKey, key_id, "revoked_at") == before["revoked_at"]
     assert await _column(Workspace, workspace_id, "report") == "off"
+    assert await _column(Workspace, workspace_id, "ping_key") is None
     assert await _column(Workspace, workspace_id, "updated_at") == before["workspace_updated_at"]
 
     unchanged = await client.get(f"/v1/monitors/{monitor_id}")
@@ -458,11 +470,13 @@ async def test_write_key_creates_a_monitor_and_receives_the_ping_url(
                 headers=headers,
             )
             assert project.status_code == 201
-            ping_key = project.json()["ping_key"]
-            assert isinstance(ping_key, str) and len(ping_key) >= 32
+            assert "ping_key" not in project.json()
             projects = await bearer.get("/v1/projects", headers=headers)
             assert projects.status_code == 200
-            assert ping_key in {row["ping_key"] for row in projects.json()}
+            assert all("ping_key" not in row for row in projects.json())
+            workspace = await bearer.get("/v1/workspace", headers=headers)
+            assert workspace.status_code == 200
+            assert "ping_key" in workspace.json()
 
 
 async def test_rejected_access_inserts_nothing(client: AsyncClient) -> None:

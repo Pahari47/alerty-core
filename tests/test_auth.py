@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import socket
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -36,6 +37,31 @@ def test_workspace_name_is_cut_to_200_characters() -> None:
     assert stored == ("A" * 188) + "'s workspace"
     assert len(stored) == 200
     assert workspace_name_for("A" * 189) == ("A" * 188) + "'s workspace"
+
+
+def test_google_certificate_lookup_uses_ipv4(monkeypatch: pytest.MonkeyPatch) -> None:
+    families: list[int] = []
+
+    def capture(host, port, family=0, type=0, proto=0, flags=0):
+        families.append(family)
+        return []
+
+    monkeypatch.setattr("alertify.auth.google._original_getaddrinfo", capture)
+
+    def fake_verify(token, request, audience=None, clock_skew_in_seconds=0):
+        socket.getaddrinfo("www.googleapis.com", 443)
+        return {
+            "iss": "https://accounts.google.com",
+            "aud": audience,
+            "sub": "sub-1",
+            "email": "ada@example.com",
+            "email_verified": True,
+        }
+
+    monkeypatch.setattr("alertify.auth.google.id_token.verify_oauth2_token", fake_verify)
+    verify_google_id_token("token", "client-id")
+    socket.getaddrinfo("www.googleapis.com", 443)
+    assert families == [socket.AF_INET, 0]
 
 
 def test_google_token_verification_does_not_call_google(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -183,6 +209,12 @@ async def test_signup_stores_hash_creates_owner_workspace_and_cookie(
     assert user.picture_url is None
     membership = await _memberships()
     assert membership == [("owner", "Ada's workspace")]
+    projects = await client.get("/v1/projects")
+    assert projects.status_code == 200
+    assert [row["name"] for row in projects.json()] == ["Default"]
+    assert "ping_key" not in projects.json()[0]
+    assert isinstance(projects.json()[0]["badge_token"], str)
+    assert isinstance(projects.json()[0]["badge_url"], str)
 
 
 async def test_duplicate_signup_is_conflict_and_does_not_create_a_workspace(
@@ -320,6 +352,10 @@ async def test_google_new_user_then_same_sub_does_not_create_another_workspace(
     assert user.picture_url == "https://lh3.googleusercontent.com/a/pat"
     assert body["user"]["picture_url"] == "https://lh3.googleusercontent.com/a/pat"
     assert await _counts() == {"users": 1, "workspaces": 1, "memberships": 1}
+    projects = await client.get("/v1/projects")
+    assert [row["name"] for row in projects.json()] == ["Default"]
+    assert "ping_key" not in projects.json()[0]
+    assert isinstance(projects.json()[0]["badge_token"], str)
 
     google_identities["again"] = GoogleClaims(
         sub="sub-pat",
@@ -337,6 +373,7 @@ async def test_google_new_user_then_same_sub_does_not_create_another_workspace(
     assert second.json()["user"]["picture_url"] == "https://lh3.googleusercontent.com/a/pat"
     assert second.json()["workspace"]["id"] == body["workspace"]["id"]
     assert await _counts() == {"users": 1, "workspaces": 1, "memberships": 1}
+    assert [row["name"] for row in (await client.get("/v1/projects")).json()] == ["Default"]
 
 
 async def test_google_links_existing_email_and_rejects_a_different_sub(
@@ -350,6 +387,7 @@ async def test_google_links_existing_email_and_rejects_a_different_sub(
     assert signup_response.status_code == 201
     created = signup_response.json()
     before = await _counts()
+    assert [row["name"] for row in (await client.get("/v1/projects")).json()] == ["Default"]
 
     google_identities["link"] = GoogleClaims(
         sub="sub-ada",
@@ -385,6 +423,7 @@ async def test_google_links_existing_email_and_rejects_a_different_sub(
     user = await _user("ada@example.com")
     assert user is not None
     assert user.google_sub == "sub-ada"
+    assert [row["name"] for row in (await client.get("/v1/projects")).json()] == ["Default"]
 
 
 async def test_google_rejects_unverified_email_bad_token_and_missing_config(

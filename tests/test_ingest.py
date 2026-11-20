@@ -1315,6 +1315,19 @@ async def _open_account(client: AsyncClient, email: str) -> None:
     assert response.status_code == 201
 
 
+async def _ping_key(client: AsyncClient) -> str:
+    current = await client.get("/v1/workspace")
+    assert current.status_code == 200
+    key = current.json().get("ping_key")
+    if isinstance(key, str):
+        return key
+    created = await client.post("/v1/workspace/ping-key")
+    assert created.status_code == 201, created.text
+    generated = created.json()["ping_key"]
+    assert isinstance(generated, str)
+    return generated
+
+
 async def _open_project(client: AsyncClient, name: str = "Ops") -> dict[str, object]:
     response = await client.post("/v1/projects", json={"name": name})
     assert response.status_code == 201
@@ -1353,9 +1366,10 @@ async def test_slug_create_then_later_post_and_token_ping(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     await _open_account(client, "slug-create@example.com")
-    project = await _open_project(client)
-    key = str(project["ping_key"])
-    project_id = str(project["id"])
+    await _open_project(client, "Later")
+    key = await _ping_key(client)
+    projects = (await client.get("/v1/projects")).json()
+    project_id = next(row["id"] for row in projects if row["name"] == "Default")
     with caplog.at_level(logging.DEBUG):
         created = await ingest.post(
             f"/ping/{key}/database-backup",
@@ -1427,63 +1441,48 @@ async def test_slug_create_then_later_post_and_token_ping(
     assert await _ping_count(monitor_id) == 5
 
 
-async def test_ambiguous_slug_records_nothing(client: AsyncClient, ingest: AsyncClient) -> None:
-    await _open_account(client, "slug-ambiguous@example.com")
-    project = await _open_project(client)
-    key = str(project["ping_key"])
-    project_id = project["id"]
-    first = await _open_monitor(client, name="One", project_id=project_id, slug="database-backup")
-    second = await _open_monitor(client, name="Two", project_id=project_id, slug="database-backup")
-    assert first["slug_ping_url"] == second["slug_ping_url"]
-    assert await _rows(Monitor) == 2
-    assert await _rows(Ping) == 0
-
-    plain = await ingest.post(f"/ping/{key}/database-backup", content=b"secret-body")
-    created = await ingest.post(
-        f"/ping/{key}/database-backup",
-        params={"create": "1"},
-        content=b"secret-body",
-    )
-    assert plain.status_code == 409
-    assert plain.text == "Ambiguous slug\n"
-    assert plain.headers["content-type"].startswith("text/plain")
-    assert "secret-body" not in plain.text
-    assert key not in plain.text
-    assert created.status_code == 409
-    assert created.text == "Ambiguous slug\n"
-    assert await _rows(Monitor) == 2
-    assert await _rows(Ping) == 0
-    assert await _rows(Event) == 0
-
-
-async def test_same_slug_in_two_projects_is_not_ambiguous(
+async def test_duplicate_slug_in_another_project_records_nothing(
     client: AsyncClient,
     ingest: AsyncClient,
 ) -> None:
-    await _open_account(client, "slug-projects@example.com")
+    await _open_account(client, "slug-unique@example.com")
     alpha = await _open_project(client, "Alpha")
     bravo = await _open_project(client, "Bravo")
+    key = await _ping_key(client)
     left = await _open_monitor(
         client,
         name="Alpha job",
         project_id=alpha["id"],
         slug="database-backup",
     )
-    right = await _open_monitor(
-        client,
-        name="Bravo job",
-        project_id=bravo["id"],
-        slug="database-backup",
+    taken = await client.post(
+        "/v1/monitors",
+        json={
+            "name": "Bravo job",
+            "grace_period_seconds": 300,
+            "schedule": _INTERVAL,
+            "project_id": bravo["id"],
+            "slug": "database-backup",
+        },
     )
-    alpha_ping = await ingest.post(f"/ping/{alpha['ping_key']}/database-backup")
-    bravo_ping = await ingest.post(f"/ping/{bravo['ping_key']}/database-backup")
-    assert alpha_ping.status_code == 200
-    assert bravo_ping.status_code == 200
+    assert taken.status_code == 409
+    assert taken.json() == {"detail": "Slug already exists"}
+    assert await _rows(Monitor) == 1
+    assert await _rows(Ping) == 0
+
+    legacy = await ingest.post(f"/ping/{key}/database-backup", content=b"secret-body")
+    root = await ingest.post(f"/{key}/database-backup", content=b"again")
+    assert legacy.status_code == 200
+    assert legacy.text == "ok\n"
+    assert root.status_code == 200
+    assert root.text == "ok\n"
+    assert key not in legacy.text
+    assert key not in root.text
+    assert await _rows(Monitor) == 1
+    assert await _ping_count(uuid.UUID(str(left["id"]))) == 2
     assert (await client.get(f"/v1/monitors/{left['id']}")).json()["status"] == "up"
-    assert (await client.get(f"/v1/monitors/{right['id']}")).json()["status"] == "up"
-    assert await _ping_count(uuid.UUID(str(left["id"]))) == 1
-    assert await _ping_count(uuid.UUID(str(right["id"]))) == 1
-    assert await _rows(Monitor) == 2
+    health = await ingest.get("/health")
+    assert health.status_code == 200
 
 
 async def test_slug_create_at_monitor_cap_records_nothing(
@@ -1492,7 +1491,7 @@ async def test_slug_create_at_monitor_cap_records_nothing(
 ) -> None:
     await _open_account(client, "slug-cap@example.com")
     project = await _open_project(client)
-    key = str(project["ping_key"])
+    key = await _ping_key(client)
     await _open_monitor(client, name="Already here", project_id=project["id"])
     assert await _rows(Monitor) == 1
     assert await _rows(Ping) == 0
@@ -1520,7 +1519,7 @@ async def test_slug_create_at_monitor_cap_records_nothing(
 async def test_slug_only_post_ignores_reads(client: AsyncClient, ingest: AsyncClient) -> None:
     await _open_account(client, "slug-only-post@example.com")
     project = await _open_project(client)
-    key = str(project["ping_key"])
+    key = await _ping_key(client)
     monitor = await _open_monitor(
         client,
         project_id=project["id"],
@@ -1565,7 +1564,7 @@ async def test_slug_bad_rid_does_not_look_up(
 ) -> None:
     await _open_account(client, "slug-rid@example.com")
     project = await _open_project(client)
-    key = str(project["ping_key"])
+    key = await _ping_key(client)
     ingest_app.state.limiter = PingRateLimiter(per_minute=60, burst=200)
 
     def fail_open(*args: object, **kwargs: object) -> None:
@@ -1625,7 +1624,7 @@ async def test_slug_start_fail_log_and_exit_code(
 ) -> None:
     await _open_account(client, "slug-routes@example.com")
     project = await _open_project(client)
-    key = str(project["ping_key"])
+    key = await _ping_key(client)
     monitor = await _open_monitor(client, project_id=project["id"], slug="database-backup")
     monitor_id = uuid.UUID(str(monitor["id"]))
     url = f"/ping/{key}/database-backup"
@@ -1694,7 +1693,7 @@ async def test_numeric_slug_is_success_and_token_exit_code_still_wins(
 ) -> None:
     await _open_account(client, "slug-zero@example.com")
     project = await _open_project(client)
-    key = str(project["ping_key"])
+    key = await _ping_key(client)
     monitor = await _open_monitor(client, name="Zero", project_id=project["id"], slug="0")
     monitor_id = uuid.UUID(str(monitor["id"]))
     token = str(monitor["ping_token"])
@@ -1737,3 +1736,40 @@ async def test_unknown_token_url_is_unchanged(ingest: AsyncClient) -> None:
     assert token not in slug.text
     assert await _rows(Ping) == 0
     assert await _rows(Monitor) == 0
+
+
+async def test_root_paths_match_the_legacy_ping_prefix(
+    client: AsyncClient,
+    ingest: AsyncClient,
+) -> None:
+    await _open_account(client, "root-ping@example.com")
+    project = await _open_project(client)
+    key = await _ping_key(client)
+    monitor = await _open_monitor(
+        client,
+        name="Root",
+        project_id=project["id"],
+        slug="nightly",
+    )
+    monitor_id = uuid.UUID(str(monitor["id"]))
+    token = str(monitor["ping_token"])
+
+    health = await ingest.get("/health")
+    assert health.status_code == 200
+    assert health.text == "ok\n"
+
+    success = await ingest.post(f"/{token}", content=b"root-ok")
+    legacy = await ingest.post(f"/ping/{token}", content=b"legacy-ok")
+    started = await ingest.post(f"/{token}/start")
+    failed = await ingest.post(f"/{token}/fail", content=b"root-fail")
+    logged = await ingest.post(f"/{token}/log", content=b"root-log")
+    coded = await ingest.post(f"/{token}/2", content=b"root-code")
+    slug = await ingest.post(f"/{key}/nightly", content=b"root-slug")
+    slug_legacy = await ingest.post(f"/ping/{key}/nightly", content=b"legacy-slug")
+    assert {success.status_code, legacy.status_code, started.status_code, failed.status_code, logged.status_code, coded.status_code, slug.status_code, slug_legacy.status_code} == {200}
+    assert success.text == "ok\n"
+    assert slug.text == "ok\n"
+    kinds = await _kinds(monitor_id)
+    assert kinds == ["success", "success", "start", "fail", "log", "fail", "success", "success"]
+    assert await ingest.get("/health")
+    assert (await ingest.get("/health")).text == "ok\n"

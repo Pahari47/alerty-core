@@ -17,6 +17,7 @@ from alertify.monitors.errors import (
     MonitorConflict,
     MonitorNotFound,
     ProjectNotFound,
+    SlugConflict,
 )
 from alertify.monitors.running import running_by_monitor
 from alertify.monitors.schedule import (
@@ -32,8 +33,10 @@ from alertify.monitors.service import (
     create_monitor,
     delete_monitor,
     get_monitor,
+    get_monitor_by_reference,
     list_monitors,
     pause_monitor,
+    require_assigned_project,
     resume_monitor,
     update_monitor,
 )
@@ -46,6 +49,7 @@ __all__ = [
     "MonitorConflict",
     "MonitorNotFound",
     "ProjectNotFound",
+    "SlugConflict",
     "ScheduleError",
     "change_monitor_status",
     "channel_ids_by_monitor",
@@ -54,6 +58,7 @@ __all__ = [
     "create_monitor",
     "delete_monitor",
     "get_monitor",
+    "get_monitor_by_reference",
     "group_ids_by_monitor",
     "interval_deadline",
     "list_monitor_channel_ids",
@@ -63,6 +68,7 @@ __all__ = [
     "next_deadline",
     "parse_schedule",
     "pause_monitor",
+    "require_assigned_project",
     "replace_monitor_channels",
     "replace_monitor_groups",
     "resume_monitor",

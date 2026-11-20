@@ -7,10 +7,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from alertify.db.models.enums import MemberRole
 from alertify.db.models.identity import User, Workspace, WorkspaceMember
 from alertify.plans import default_plan_id
+from alertify.workspaces.ping_key import (
+    PingKeyExists,
+    PingKeyNotFound,
+    generate_workspace_ping_key,
+    regenerate_workspace_ping_key,
+)
 from alertify.workspaces.settings import update_reminder, update_report
 
 _WORKSPACE_SUFFIX = "'s workspace"
 _WORKSPACE_NAME_MAX = 200
+_DEFAULT_PROJECT_NAME = "Default"
 
 
 def workspace_name_for(owner_name: str) -> str:
@@ -53,11 +60,19 @@ async def create_owner_workspace(
     session.add(workspace)
     session.add(membership)
     await session.flush()
+    # Imported here so projects can stay free of a workspaces import.
+    from alertify.projects import create_project
+
+    await create_project(session, workspace.id, _DEFAULT_PROJECT_NAME)
     return workspace, membership
 
 
 __all__ = [
+    "PingKeyExists",
+    "PingKeyNotFound",
     "create_owner_workspace",
+    "generate_workspace_ping_key",
+    "regenerate_workspace_ping_key",
     "update_reminder",
     "update_report",
     "workspace_name_for",

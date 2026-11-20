@@ -105,7 +105,8 @@ async def test_new_monitor_and_project_get_badge_tokens(client: AsyncClient) -> 
 
     listed = await client.get("/v1/projects")
     assert listed.status_code == 200
-    assert listed.json()[0]["badge_token"] == project_body["badge_token"]
+    ops = next(row for row in listed.json() if row["name"] == "Ops")
+    assert ops["badge_token"] == project_body["badge_token"]
     renamed = await client.patch(f"/v1/projects/{project_body['id']}", json={"name": "Ops West"})
     assert renamed.status_code == 200
     assert renamed.json()["badge_token"] == project_body["badge_token"]
@@ -363,12 +364,22 @@ async def test_deleting_a_project_deletes_its_badge(client: AsyncClient) -> None
     assert created.status_code == 201
     monitor_token = created.json()["badge_token"]
 
+    blocked = await client.delete(f"/v1/projects/{project_id}")
+    assert blocked.status_code == 400
+    assert blocked.json() == {"detail": "Move or delete this project's monitors first"}
+    async with _open_client() as anon:
+        kept = await _get_badge(anon, project_token, "json")
+        assert kept.status_code == 200
+        assert kept.json()["label"] == "Ops"
+        still = await _get_badge(anon, monitor_token, "json")
+        assert still.status_code == 200
+
+    removed = await client.delete(f"/v1/monitors/{created.json()['id']}")
+    assert removed.status_code == 204
     deleted = await client.delete(f"/v1/projects/{project_id}")
     assert deleted.status_code == 204
     async with _open_client() as anon:
         gone = await _get_badge(anon, project_token, "json")
         assert gone.status_code == 404
         assert gone.json() == {"detail": "Badge not found"}
-        still = await _get_badge(anon, monitor_token, "json")
-        assert still.status_code == 200
-        assert still.json()["status"] == "up"
+        assert project_token not in gone.text

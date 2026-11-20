@@ -211,7 +211,7 @@ async def test_bearer_is_used_when_a_cookie_is_also_sent(client: AsyncClient) ->
             headers={"Authorization": f"Bearer {raw}"},
         )
     assert listed.status_code == 200
-    assert [row["name"] for row in listed.json()] == ["Alpha"]
+    assert [row["name"] for row in listed.json()] == ["Alpha", "Default"]
 
 
 async def test_other_workspace_monitor_is_not_found(client: AsyncClient) -> None:

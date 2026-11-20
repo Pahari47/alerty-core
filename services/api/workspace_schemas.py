@@ -1,9 +1,10 @@
 """HTTP bodies for /v1/workspace. The auth response does not use these."""
 
 import uuid
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, Field, SerializerFunctionWrapHandler, model_serializer, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 ReportValue = Literal["off", "weekly", "monthly"]
 ReminderValue = Literal["off", "hourly", "daily"]
@@ -31,3 +32,13 @@ class WorkspaceSettingsResponse(BaseModel):
     name: str
     report: ReportValue
     reminder: ReminderValue
+    ping_key: str | None
+    reveal_secrets: SkipJsonSchema[bool] = Field(default=True, exclude=True)
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """A read-only caller does not receive the ping key. Do not log it."""
+        data = handler(self)
+        if not self.reveal_secrets:
+            data.pop("ping_key", None)
+        return data
