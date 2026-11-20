@@ -1,9 +1,9 @@
-"""HTTP bodies for /v1/billing and /v1/plans. Dodo ids are not in these models."""
+"""HTTP bodies for /v1/billing and /v1/plans. Responses do not include Dodo ids."""
 
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, field_validator
 
 PlanCode = Literal["pro", "agency"]
 Interval = Literal["month", "year"]
@@ -12,6 +12,22 @@ Interval = Literal["month", "year"]
 class CheckoutRequest(BaseModel):
     plan: PlanCode
     interval: Interval
+
+
+class ConfirmRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    subscription_id: str
+
+    @field_validator("subscription_id", mode="before")
+    @classmethod
+    def subscription_id_not_blank(cls, value: object) -> object:
+        if not isinstance(value, str):
+            return value
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Subscription id must not be blank")
+        return cleaned
 
 
 class PlanResponse(BaseModel):

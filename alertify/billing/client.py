@@ -11,7 +11,11 @@ from typing import Protocol
 import httpx
 
 from alertify.billing.catalog import dodo_base_url
-from alertify.billing.errors import BillingNotConfigured, BillingProviderError
+from alertify.billing.errors import (
+    BillingNotConfigured,
+    BillingProviderError,
+    SubscriptionNotFound,
+)
 from alertify.config import settings
 
 _USER_AGENT = "Alerty (https://alerty.in, 1.0)"
@@ -20,13 +24,15 @@ _ID = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
 
 
 class DodoClient(Protocol):
-    """The three calls checkout, plan change, and the portal need."""
+    """Checkout, plan change, the portal, and a subscription read."""
 
     async def create_checkout(self, body: Mapping[str, object]) -> str: ...
 
     async def change_plan(self, subscription_id: str, body: Mapping[str, object]) -> None: ...
 
     async def create_portal_session(self, customer_id: str, return_url: str) -> str: ...
+
+    async def retrieve_subscription(self, subscription_id: str) -> dict[str, object]: ...
 
 
 def open_client() -> httpx.AsyncClient:
@@ -35,7 +41,7 @@ def open_client() -> httpx.AsyncClient:
 
 
 class HttpxDodoClient:
-    """POST JSON to the test host. A non-2xx response raises without its body."""
+    """Call the test host. A non-2xx response raises without its body."""
 
     def __init__(self, client_factory: Callable[[], httpx.AsyncClient] | None = None) -> None:
         self._client_factory = client_factory or open_client
@@ -62,11 +68,30 @@ class HttpxDodoClient:
             raise BillingProviderError
         return link
 
+    async def retrieve_subscription(self, subscription_id: str) -> dict[str, object]:
+        # Docs: GET /subscriptions/{subscription_id}. A 404 is an unknown id.
+        return await self._exchange(
+            "GET",
+            f"/subscriptions/{_path_id(subscription_id)}",
+            None,
+            not_found=SubscriptionNotFound,
+        )
+
     async def _post(
         self,
         path: str,
         body: Mapping[str, object] | None,
         params: Mapping[str, str] | None = None,
+    ) -> dict[str, object]:
+        return await self._exchange("POST", path, body, params)
+
+    async def _exchange(
+        self,
+        method: str,
+        path: str,
+        body: Mapping[str, object] | None,
+        params: Mapping[str, str] | None = None,
+        not_found: type[SubscriptionNotFound] | None = None,
     ) -> dict[str, object]:
         token = settings.dodo_payments_api_key.strip()
         base = dodo_base_url()
@@ -81,7 +106,8 @@ class HttpxDodoClient:
         }
         try:
             async with self._client_factory() as client:
-                response = await client.post(
+                response = await client.request(
+                    method,
                     f"{base}{path}",
                     headers=headers,
                     params=params,
@@ -89,6 +115,8 @@ class HttpxDodoClient:
                 )
         except Exception:
             raise BillingProviderError from None
+        if not_found is not None and response.status_code == 404:
+            raise not_found()
         if response.status_code < 200 or response.status_code >= 300:
             raise BillingProviderError
         if not response.content:

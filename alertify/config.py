@@ -70,8 +70,8 @@ class Settings(BaseSettings):
     dodo_payments_base_url: str = "https://test.dodopayments.com"
     dodo_product_pro_monthly: str = ""
     dodo_product_pro_yearly: str = ""
-    dodo_product_agency_monthly: str = ""
-    dodo_product_agency_yearly: str = ""
+    dodo_product_max_monthly: str = ""
+    dodo_product_max_yearly: str = ""
 
     model_config = SettingsConfigDict(
         env_file=_BACKEND_ROOT / ".env",

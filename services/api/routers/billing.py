@@ -13,8 +13,10 @@ from alertify.billing import (
     DodoClient,
     NoBillingAccount,
     PlanAlreadyActive,
+    SubscriptionNotFound,
     accept_webhook,
     billing_snapshot,
+    confirm_subscription,
     list_public_plans,
     start_checkout,
     start_portal,
@@ -26,6 +28,7 @@ from services.api.billing_schemas import (
     BillingResponse,
     CheckoutRequest,
     CheckoutResponse,
+    ConfirmRequest,
     OfferResponse,
     PlanResponse,
     PlansResponse,
@@ -99,6 +102,31 @@ async def checkout(
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     await session.commit()
     return CheckoutResponse(url=result.url)
+
+
+@router.post("/confirm", response_model=BillingResponse)
+async def confirm(
+    body: ConfirmRequest,
+    context: AuthContext = Depends(get_billing_session),
+    session: AsyncSession = Depends(get_session),
+    client: DodoClient = Depends(get_dodo_client),
+) -> BillingResponse:
+    _require_owner(context)
+    try:
+        snapshot = await confirm_subscription(
+            session,
+            workspace_id=context.workspace.id,
+            subscription_id=body.subscription_id,
+            client=client,
+        )
+    except SubscriptionNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except _DOMAIN_ERRORS as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except BillingProviderError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    await session.commit()
+    return _billing_response(snapshot)
 
 
 @router.post("/portal", response_model=PortalResponse)

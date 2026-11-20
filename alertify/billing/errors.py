@@ -27,3 +27,10 @@ class BillingProviderError(Exception):
 
     def __init__(self) -> None:
         super().__init__("Billing provider request failed.")
+
+
+class SubscriptionNotFound(Exception):
+    """The subscription is missing, or it does not belong to this workspace."""
+
+    def __init__(self) -> None:
+        super().__init__("Subscription not found.")

@@ -18,9 +18,9 @@ from httpx import AsyncClient
 from sqlalchemy import func, select, text
 
 from alertify.billing.client import HttpxDodoClient
-from alertify.billing.errors import BillingNotConfigured, BillingProviderError
+from alertify.billing.errors import BillingNotConfigured, BillingProviderError, SubscriptionNotFound
 from alertify.billing.signatures import verify_webhook
-from alertify.config import settings
+from alertify.config import Settings, settings
 from alertify.db.models.billing import BillingEvent, Subscription
 from alertify.db.models.enums import ChannelType, MemberRole
 from alertify.db.models.identity import ApiKey, Workspace, WorkspaceMember
@@ -46,23 +46,28 @@ _FIELDS = (
     "dodo_payments_base_url",
     "dodo_product_pro_monthly",
     "dodo_product_pro_yearly",
-    "dodo_product_agency_monthly",
-    "dodo_product_agency_yearly",
+    "dodo_product_max_monthly",
+    "dodo_product_max_yearly",
 )
 _NOT_CONFIGURED = {"detail": "Billing is not configured."}
 _ALREADY_ACTIVE = {"detail": "This plan is already active."}
 _NO_ACCOUNT = {"detail": "No billing account yet."}
+_SUBSCRIPTION_MISSING = {"detail": "Subscription not found."}
+_PROVIDER_FAILED = {"detail": "Billing provider request failed."}
 _SCHEDULE = {"type": "interval", "every": 5, "unit": "minutes"}
 
 
 class FakeDodo:
-    """Records checkout, plan change, and portal calls. It never opens a socket."""
+    """Records Dodo calls. It never opens a socket."""
 
     def __init__(self, *, fail_change: bool = False) -> None:
         self.fail_change = fail_change
         self.checkouts: list[dict[str, object]] = []
         self.changes: list[dict[str, object]] = []
         self.portals: list[dict[str, str]] = []
+        self.retrieved: list[str] = []
+        self.subscription: dict[str, object] | None = None
+        self.retrieve_error: Exception | None = None
 
     async def create_checkout(self, body: Mapping[str, object]) -> str:
         self.checkouts.append(dict(body))
@@ -77,6 +82,14 @@ class FakeDodo:
         self.portals.append({"customer_id": customer_id, "return_url": return_url})
         return _PORTAL_URL
 
+    async def retrieve_subscription(self, subscription_id: str) -> dict[str, object]:
+        self.retrieved.append(subscription_id)
+        if self.retrieve_error is not None:
+            raise self.retrieve_error
+        if self.subscription is None:
+            raise SubscriptionNotFound
+        return dict(self.subscription)
+
 
 def _install(fake: FakeDodo) -> None:
     app.dependency_overrides[get_dodo_client] = lambda: fake
@@ -90,8 +103,8 @@ def _configured(**overrides: str) -> Iterator[None]:
     settings.dodo_payments_base_url = "https://test.dodopayments.com"
     settings.dodo_product_pro_monthly = "pdt_pro_month"
     settings.dodo_product_pro_yearly = "pdt_pro_year"
-    settings.dodo_product_agency_monthly = "pdt_agency_month"
-    settings.dodo_product_agency_yearly = "pdt_agency_year"
+    settings.dodo_product_max_monthly = "pdt_max_month"
+    settings.dodo_product_max_yearly = "pdt_max_year"
     for name, value in overrides.items():
         setattr(settings, name, value)
     try:
@@ -99,6 +112,14 @@ def _configured(**overrides: str) -> Iterator[None]:
     finally:
         for name, value in saved.items():
             setattr(settings, name, value)
+
+
+def test_max_env_names_fill_the_product_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DODO_PRODUCT_MAX_MONTHLY", "pdt_max_month")
+    monkeypatch.setenv("DODO_PRODUCT_MAX_YEARLY", "pdt_max_year")
+    fresh = Settings(_env_file=None)
+    assert fresh.dodo_product_max_monthly == "pdt_max_month"
+    assert fresh.dodo_product_max_yearly == "pdt_max_year"
 
 
 def _sign(body: bytes, *, webhook_id: str, timestamp: str, secret: str = _WEBHOOK_SECRET) -> str:
@@ -144,6 +165,15 @@ def _payload(
     if next_billing_date is not None:
         data["next_billing_date"] = next_billing_date
     return {"type": event_type, "data": data}
+
+
+def _dodo_subscription(
+    workspace_id: uuid.UUID | None,
+    **kwargs: object,
+) -> dict[str, object]:
+    data = _payload("subscription.active", workspace_id, **kwargs)["data"]
+    assert isinstance(data, dict)
+    return data
 
 
 async def _signup(client: AsyncClient, email: str = "ada@example.com") -> uuid.UUID:
@@ -314,7 +344,7 @@ async def test_get_billing_hides_dodo_ids_and_reports_configuration(client: Asyn
     ]
     assert [item["configured"] for item in body["offers"]] == [False, False, False, False]
 
-    with _configured(dodo_product_pro_yearly="", dodo_product_agency_monthly="", dodo_product_agency_yearly=""):
+    with _configured(dodo_product_pro_yearly="", dodo_product_max_monthly="", dodo_product_max_yearly=""):
         partial = await client.get("/v1/billing")
     assert partial.status_code == 200
     partial_body = partial.json()
@@ -633,7 +663,7 @@ async def test_same_product_is_400_and_a_different_product_changes_plan(client: 
     assert fake.changes == [
         {
             "subscription_id": "sub_123",
-            "product_id": "pdt_agency_year",
+            "product_id": "pdt_max_year",
             "quantity": 1,
             "proration_billing_mode": "prorated_immediately_keep_cycle",
         }
@@ -646,7 +676,7 @@ async def test_same_product_is_400_and_a_different_product_changes_plan(client: 
         row = await session.scalar(select(Subscription))
         events = await session.scalar(select(func.count()).select_from(BillingEvent))
         assert row is not None
-        assert row.dodo_product_id == "pdt_agency_year"
+        assert row.dodo_product_id == "pdt_max_year"
         assert row.interval == "year"
         assert row.status == "past_due"
         assert events == 2
@@ -767,6 +797,197 @@ def test_raw_webhook_secret_verifies_without_the_prefix() -> None:
     ) is False
 
 
+async def test_confirm_active_subscription_moves_free_to_pro(client: AsyncClient) -> None:
+    workspace_id = await _signup(client)
+    fake = FakeDodo()
+    fake.subscription = _dodo_subscription(workspace_id)
+    _install(fake)
+    with _configured():
+        confirmed = await client.post(
+            "/v1/billing/confirm",
+            json={"subscription_id": "sub_123"},
+        )
+        listed = await client.get("/v1/billing")
+    assert confirmed.status_code == 200
+    assert confirmed.json()["plan"]["code"] == "pro"
+    assert confirmed.json() == listed.json()
+    assert await _plan_code(workspace_id) == "pro"
+    body = confirmed.json()
+    assert body["subscription"]["status"] == "active"
+    assert body["subscription"]["interval"] == "month"
+    assert body["subscription"]["cancel_at_period_end"] is False
+    assert body["subscription"]["current_period_ends_at"].startswith("2026-12-21")
+    assert "pdt_pro_month" not in confirmed.text
+    assert "cus_123" not in confirmed.text
+    assert "sub_123" not in confirmed.text
+    assert fake.retrieved == ["sub_123"]
+    async with session_factory() as session:
+        row = await session.scalar(select(Subscription))
+        assert row is not None
+        assert row.workspace_id == workspace_id
+        assert row.dodo_subscription_id == "sub_123"
+        assert row.dodo_product_id == "pdt_pro_month"
+        assert row.dodo_customer_id == "cus_123"
+        assert row.status == "active"
+        assert row.interval == "month"
+        assert row.cancel_at_period_end is False
+
+
+async def test_confirm_rejects_another_workspaces_subscription(client: AsyncClient) -> None:
+    owner = await _signup(client)
+    other = await _signup(client, email="grace@example.com")
+    fake = FakeDodo()
+    fake.subscription = _dodo_subscription(owner)
+    _install(fake)
+    with _configured():
+        denied = await client.post(
+            "/v1/billing/confirm",
+            json={"subscription_id": "sub_123"},
+        )
+    assert denied.status_code == 404
+    assert denied.json() == _SUBSCRIPTION_MISSING
+    assert fake.retrieved == ["sub_123"]
+    assert await _plan_code(owner) == "free"
+    assert await _plan_code(other) == "free"
+    async with session_factory() as session:
+        assert await session.scalar(select(func.count()).select_from(Subscription)) == 0
+
+
+async def test_confirm_missing_workspace_and_unknown_subscription_change_nothing(
+    client: AsyncClient,
+) -> None:
+    workspace_id = await _signup(client)
+    fake = FakeDodo()
+    fake.subscription = _dodo_subscription(None)
+    _install(fake)
+    with _configured():
+        missing_workspace = await client.post(
+            "/v1/billing/confirm",
+            json={"subscription_id": "sub_123"},
+        )
+        fake.subscription = None
+        unknown = await client.post(
+            "/v1/billing/confirm",
+            json={"subscription_id": "sub_missing"},
+        )
+    assert missing_workspace.status_code == 404
+    assert missing_workspace.json() == _SUBSCRIPTION_MISSING
+    assert unknown.status_code == 404
+    assert unknown.json() == _SUBSCRIPTION_MISSING
+    assert await _plan_code(workspace_id) == "free"
+    async with session_factory() as session:
+        assert await session.scalar(select(func.count()).select_from(Subscription)) == 0
+
+
+async def test_confirm_non_active_status_stays_free(client: AsyncClient) -> None:
+    workspace_id = await _signup(client)
+    fake = FakeDodo()
+    fake.subscription = _dodo_subscription(workspace_id, status="pending")
+    _install(fake)
+    with _configured():
+        confirmed = await client.post(
+            "/v1/billing/confirm?status=active",
+            json={"subscription_id": "sub_123"},
+        )
+    assert confirmed.status_code == 200
+    assert confirmed.json()["plan"]["code"] == "free"
+    assert confirmed.json()["subscription"] is None
+    assert await _plan_code(workspace_id) == "free"
+    async with session_factory() as session:
+        assert await session.scalar(select(func.count()).select_from(Subscription)) == 0
+
+
+async def test_confirm_member_is_403(client: AsyncClient) -> None:
+    workspace_id = await _signup(client)
+    async with session_factory() as session:
+        membership = await session.scalar(
+            select(WorkspaceMember).where(WorkspaceMember.workspace_id == workspace_id)
+        )
+        assert membership is not None
+        membership.role = MemberRole.MEMBER.value
+        await session.commit()
+    fake = FakeDodo()
+    fake.subscription = _dodo_subscription(workspace_id)
+    _install(fake)
+    with _configured():
+        denied = await client.post(
+            "/v1/billing/confirm",
+            json={"subscription_id": "sub_123"},
+        )
+    assert denied.status_code == 403
+    assert denied.json() == {"detail": "Only an owner can change billing."}
+    assert fake.retrieved == []
+    assert await _plan_code(workspace_id) == "free"
+
+
+async def test_confirm_bearer_key_is_403(client: AsyncClient) -> None:
+    workspace_id = await _signup(client)
+    created = await client.post("/v1/api-keys", json={"name": "CI"})
+    assert created.status_code == 201
+    raw = created.json()["key"]
+    fake = FakeDodo()
+    fake.subscription = _dodo_subscription(workspace_id)
+    _install(fake)
+    with _configured():
+        denied = await client.post(
+            "/v1/billing/confirm",
+            json={"subscription_id": "sub_123"},
+            headers={"Authorization": f"Bearer {raw}"},
+        )
+    assert denied.status_code == 403
+    assert denied.json() == {"detail": "Billing requires a signed-in session."}
+    assert fake.retrieved == []
+    assert await _plan_code(workspace_id) == "free"
+    async with session_factory() as session:
+        key = await session.scalar(select(ApiKey))
+        assert key is not None
+        assert key.last_used_at is None
+
+
+async def test_confirm_rejects_a_blank_or_extra_body(client: AsyncClient) -> None:
+    await _signup(client)
+    fake = FakeDodo()
+    _install(fake)
+    with _configured():
+        for body in (
+            {},
+            {"subscription_id": ""},
+            {"subscription_id": "   "},
+            {"subscription_id": 12},
+            {"subscription_id": "sub_123", "status": "active"},
+        ):
+            rejected = await client.post("/v1/billing/confirm", json=body)
+            assert rejected.status_code == 422
+    assert fake.retrieved == []
+
+
+async def test_confirm_is_400_when_unconfigured_and_502_when_dodo_fails(
+    client: AsyncClient,
+) -> None:
+    workspace_id = await _signup(client)
+    fake = FakeDodo()
+    fake.subscription = _dodo_subscription(workspace_id)
+    _install(fake)
+    unconfigured = await client.post(
+        "/v1/billing/confirm",
+        json={"subscription_id": "sub_123"},
+    )
+    assert unconfigured.status_code == 400
+    assert unconfigured.json() == _NOT_CONFIGURED
+    assert fake.retrieved == []
+    fake.retrieve_error = BillingProviderError()
+    with _configured():
+        failed = await client.post(
+            "/v1/billing/confirm",
+            json={"subscription_id": "sub_123"},
+        )
+    assert failed.status_code == 502
+    assert failed.json() == _PROVIDER_FAILED
+    assert await _plan_code(workspace_id) == "free"
+    async with session_factory() as session:
+        assert await session.scalar(select(func.count()).select_from(Subscription)) == 0
+
+
 async def test_dodo_client_posts_the_documented_test_paths() -> None:
     seen: list[httpx.Request] = []
 
@@ -786,7 +1007,7 @@ async def test_dodo_client_posts_the_documented_test_paths() -> None:
         await client.change_plan(
             "sub_123",
             {
-                "product_id": "pdt_agency_year",
+                "product_id": "pdt_max_year",
                 "quantity": 1,
                 "proration_billing_mode": "prorated_immediately_keep_cycle",
             },
@@ -803,6 +1024,47 @@ async def test_dodo_client_posts_the_documented_test_paths() -> None:
     assert json.loads(seen[1].content)["proration_billing_mode"] == "prorated_immediately_keep_cycle"
 
 
+async def test_dodo_client_gets_the_subscription() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path == "/subscriptions/sub_missing":
+            return httpx.Response(404, json={"message": "nope"})
+        if request.url.path == "/subscriptions/sub_broken":
+            return httpx.Response(500, json={"message": "nope"})
+        return httpx.Response(
+            200,
+            json={
+                "subscription_id": "sub_123",
+                "status": "active",
+                "product_id": "pdt_pro_month",
+            },
+        )
+
+    client = HttpxDodoClient(
+        lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    with _configured():
+        payload = await client.retrieve_subscription("sub_123")
+        with pytest.raises(SubscriptionNotFound) as missing:
+            await client.retrieve_subscription("sub_missing")
+        with pytest.raises(BillingProviderError) as failed:
+            await client.retrieve_subscription("sub_broken")
+    assert payload["subscription_id"] == "sub_123"
+    assert str(missing.value) == "Subscription not found."
+    assert str(failed.value) == "Billing provider request failed."
+    assert "nope" not in str(missing.value)
+    assert "nope" not in str(failed.value)
+    assert [request.method for request in seen] == ["GET", "GET", "GET"]
+    assert [str(request.url) for request in seen] == [
+        "https://test.dodopayments.com/subscriptions/sub_123",
+        "https://test.dodopayments.com/subscriptions/sub_missing",
+        "https://test.dodopayments.com/subscriptions/sub_broken",
+    ]
+    assert seen[0].headers["authorization"] == f"Bearer {_API_KEY}"
+
+
 async def test_live_host_is_not_called() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError(f"Dodo was called at {request.url}")
@@ -813,6 +1075,8 @@ async def test_live_host_is_not_called() -> None:
     with _configured(dodo_payments_base_url="https://live.dodopayments.com"):
         with pytest.raises(BillingNotConfigured):
             await client.create_checkout({"product_cart": [{"product_id": "pdt_pro_month", "quantity": 1}]})
+        with pytest.raises(BillingNotConfigured):
+            await client.retrieve_subscription("sub_123")
 
 
 def test_settings_repr_hides_dodo_secrets() -> None:

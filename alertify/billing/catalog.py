@@ -32,8 +32,8 @@ def offers() -> tuple[Offer, ...]:
     return (
         Offer("pro", "month", 1600, _CURRENCY, settings.dodo_product_pro_monthly),
         Offer("pro", "year", 16000, _CURRENCY, settings.dodo_product_pro_yearly),
-        Offer("agency", "month", 3900, _CURRENCY, settings.dodo_product_agency_monthly),
-        Offer("agency", "year", 39000, _CURRENCY, settings.dodo_product_agency_yearly),
+        Offer("agency", "month", 3900, _CURRENCY, settings.dodo_product_max_monthly),
+        Offer("agency", "year", 39000, _CURRENCY, settings.dodo_product_max_yearly),
     )
 
 

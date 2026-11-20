@@ -30,8 +30,8 @@ os.environ["DODO_PAYMENTS_WEBHOOK_KEY"] = ""
 os.environ["DODO_PAYMENTS_BASE_URL"] = "https://test.dodopayments.com"
 os.environ["DODO_PRODUCT_PRO_MONTHLY"] = ""
 os.environ["DODO_PRODUCT_PRO_YEARLY"] = ""
-os.environ["DODO_PRODUCT_AGENCY_MONTHLY"] = ""
-os.environ["DODO_PRODUCT_AGENCY_YEARLY"] = ""
+os.environ["DODO_PRODUCT_MAX_MONTHLY"] = ""
+os.environ["DODO_PRODUCT_MAX_YEARLY"] = ""
 
 from sqlalchemy import text
 from sqlalchemy.engine import make_url

@@ -1,9 +1,10 @@
-"""Checkout, the customer portal, and webhook entitlement.
+"""Checkout, the customer portal, webhook entitlement, and confirmation.
 
 Functions take a session, flush, and return. The route commits. Dodo is
-called only for checkout, plan change, and the portal. A successful
-change-plan writes the workspace plan in this session. A new checkout
-does not. A webhook never deletes monitors, pings, or channels.
+called for checkout, plan change, the portal, and a subscription read.
+A successful change-plan writes the workspace plan in this session. A new
+checkout does not until Dodo reports the subscription active. A webhook
+never deletes monitors, pings, or channels.
 """
 
 import json
@@ -32,6 +33,7 @@ from alertify.billing.errors import (
     BillingProviderError,
     NoBillingAccount,
     PlanAlreadyActive,
+    SubscriptionNotFound,
 )
 from alertify.config import settings
 from alertify.db.models.billing import BillingEvent, Subscription
@@ -219,6 +221,32 @@ async def start_portal(
         raise NoBillingAccount
     origin = settings.frontend_origin.rstrip("/")
     return await client.create_portal_session(customer_id, f"{origin}/settings/billing")
+
+
+async def confirm_subscription(
+    session: AsyncSession,
+    *,
+    workspace_id: uuid.UUID,
+    subscription_id: str,
+    client: DodoClient,
+) -> BillingSnapshot:
+    """Apply an active Dodo subscription that belongs to this workspace.
+
+    The subscription comes from Dodo. A status supplied by the browser is
+    not an input. Status active uses the webhook apply path. Any other
+    status leaves the plan where it is.
+    """
+    if not calls_allowed():
+        raise BillingNotConfigured
+    data = await client.retrieve_subscription(subscription_id)
+    if _metadata_workspace(data) != workspace_id:
+        raise SubscriptionNotFound
+    if _status(data) == "active":
+        workspace = await _locked_workspace(session, workspace_id)
+        if workspace is None:
+            raise LookupError("Workspace is missing.")
+        await _apply(session, workspace, "subscription.active", data)
+    return await billing_snapshot(session, workspace_id)
 
 
 async def accept_webhook(
