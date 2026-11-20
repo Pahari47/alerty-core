@@ -62,6 +62,16 @@ class Settings(BaseSettings):
     telegram_bot_username: str = ""
     telegram_webhook_secret: str = Field(default="", repr=False)
     telegram_webhook_url: str = ""
+    # Empty Dodo values leave the API running. Checkout then returns 400.
+    # repr is off so a settings dump cannot print the API key or the webhook key.
+    # The base URL stays on the test host. The live host is not called.
+    dodo_payments_api_key: str = Field(default="", repr=False)
+    dodo_payments_webhook_key: str = Field(default="", repr=False)
+    dodo_payments_base_url: str = "https://test.dodopayments.com"
+    dodo_product_pro_monthly: str = ""
+    dodo_product_pro_yearly: str = ""
+    dodo_product_max_monthly: str = ""
+    dodo_product_max_yearly: str = ""
 
     model_config = SettingsConfigDict(
         env_file=_BACKEND_ROOT / ".env",

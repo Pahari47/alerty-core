@@ -7,6 +7,7 @@ from fastapi import Cookie, Depends, Header, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from alertify.api_keys import authenticate_api_key
+from alertify.billing import DodoClient, default_dodo_client
 from alertify.auth.errors import InvalidToken
 from alertify.auth.google import GoogleClaims, verify_google_id_token
 from alertify.auth.service import AuthContext, load_user_context
@@ -19,6 +20,7 @@ from alertify.slack.client import SlackClient, default_slack_client
 from alertify.telegram.client import TelegramClient, default_telegram_client
 
 _READ_ONLY_DETAIL = "This API key is read-only."
+_BILLING_SESSION_DETAIL = "Billing requires a signed-in session."
 
 GoogleVerifier = Callable[[str, str], GoogleClaims]
 
@@ -77,6 +79,22 @@ def get_discord_client() -> DiscordClient:
 def get_slack_client() -> SlackClient:
     """The process Slack client. Tests override this so they do not call Slack."""
     return default_slack_client
+
+
+def get_dodo_client() -> DodoClient:
+    """The process Dodo client. Tests override this so they do not call Dodo."""
+    return default_dodo_client
+
+
+async def get_billing_session(
+    session: AsyncSession = Depends(get_session),
+    session_token: str | None = Cookie(default=None, alias=settings.auth_cookie_name),
+    authorization: str | None = Header(default=None),
+) -> AuthContext:
+    """Cookie session for billing. A bearer API key is 403 and is not looked up."""
+    if authorization is not None:
+        raise HTTPException(status_code=403, detail=_BILLING_SESSION_DETAIL)
+    return await _context_from_cookie(session, session_token)
 
 
 def get_telegram_client() -> TelegramClient:

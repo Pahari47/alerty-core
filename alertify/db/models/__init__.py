@@ -1,5 +1,6 @@
 """All tables. Importing this package registers them on ``Base.metadata``."""
 
+from alertify.db.models.billing import BillingEvent, Subscription
 from alertify.db.models.delivery import Channel, Event, Notification, NotificationAttempt
 from alertify.db.models.discord import DiscordInstall
 from alertify.db.models.slack import SlackInstall
@@ -40,6 +41,7 @@ __all__ = [
     "ApiKeyAccess",
     "Badge",
     "BadgeKind",
+    "BillingEvent",
     "Channel",
     "ChannelGroup",
     "ChannelGroupChannel",
@@ -67,6 +69,7 @@ __all__ = [
     "ReportCadence",
     "ScheduleType",
     "SlackInstall",
+    "Subscription",
     "User",
     "Workspace",
     "WorkspaceMember",

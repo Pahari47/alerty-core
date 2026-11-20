@@ -23,6 +23,15 @@ os.environ["AUTH_COOKIE_NAME"] = "alertify_session"
 os.environ["AUTH_TOKEN_TTL_SECONDS"] = "1209600"
 os.environ["ENVIRONMENT"] = "development"
 os.environ["GOOGLE_CLIENT_ID"] = "test-google-client-id"
+# Billing stays off unless a test sets the process settings. Empty values
+# keep checkout from using a key that may exist only in a local env file.
+os.environ["DODO_PAYMENTS_API_KEY"] = ""
+os.environ["DODO_PAYMENTS_WEBHOOK_KEY"] = ""
+os.environ["DODO_PAYMENTS_BASE_URL"] = "https://test.dodopayments.com"
+os.environ["DODO_PRODUCT_PRO_MONTHLY"] = ""
+os.environ["DODO_PRODUCT_PRO_YEARLY"] = ""
+os.environ["DODO_PRODUCT_MAX_MONTHLY"] = ""
+os.environ["DODO_PRODUCT_MAX_YEARLY"] = ""
 
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
@@ -57,7 +66,9 @@ async def clean_database(migrate_test_database: None) -> AsyncIterator[None]:
         current = await session.scalar(text("SELECT current_database()"))
         if current != _TEST_DATABASE_NAME:
             raise RuntimeError(f"Refusing to truncate database {current!r}")
-        await session.execute(text("TRUNCATE TABLE users, workspaces CASCADE"))
+        await session.execute(
+            text("TRUNCATE TABLE users, workspaces, billing_events CASCADE")
+        )
         await session.commit()
     yield
 

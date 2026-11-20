@@ -420,10 +420,14 @@ async def test_deliver_one_401_fails_on_the_first_attempt() -> None:
 async def test_free_plan_includes_ntfy_after_upgrade() -> None:
     async with session_factory() as session:
         plans = list(await session.scalars(select(Plan)))
-        stored = [(plan.code, list(plan.allowed_channels)) for plan in plans]
-    assert stored
-    free = [channels for code, channels in stored if code == "free"]
-    assert free == [["email", "slack", "telegram", "webhook", "discord", "ntfy", "pagerduty", "msteams", "apprise"]]
-    for code, channels in stored:
-        if code != "free":
-            assert "ntfy" not in channels
+        stored = {plan.code: list(plan.allowed_channels) for plan in plans}
+    assert stored["free"] == [
+        "email",
+        "slack",
+        "telegram",
+        "webhook",
+        "discord",
+        "ntfy",
+    ]
+    assert "ntfy" in stored["pro"]
+    assert "ntfy" in stored["agency"]
