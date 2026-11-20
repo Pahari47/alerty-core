@@ -14,6 +14,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from alertify.channels.errors import ChannelNotFound, InvalidChannel
 from alertify.db.models.delivery import Channel
 from alertify.db.models.enums import AlertMode, ChannelType
+from alertify.discord import (
+    DiscordNotConfigured,
+    DiscordNotInServer,
+    resolve_stored_config,
+)
+from alertify.discord.client import DiscordClient, default_discord_client
 from alertify.notifications.channels import (
     apprise,
     discord,
@@ -46,7 +52,6 @@ _CONFIG = {
     ChannelType.SLACK.value: slack.stored_config,
     ChannelType.TELEGRAM.value: telegram.stored_config,
     ChannelType.WEBHOOK.value: webhook.stored_config,
-    ChannelType.DISCORD.value: discord.stored_config,
     ChannelType.NTFY.value: ntfy.stored_config,
     ChannelType.PAGERDUTY.value: pagerduty.stored_config,
     ChannelType.MSTEAMS.value: msteams.stored_config,
@@ -98,6 +103,7 @@ async def create_channel(
     config: object,
     enabled: bool = True,
     alert_mode: str = AlertMode.DOWN_AND_RECOVERY.value,
+    discord_client: DiscordClient | None = None,
 ) -> Channel:
     """Insert a channel. ``enabled`` defaults to true. Type cannot be changed later.
 
@@ -105,7 +111,13 @@ async def create_channel(
     ``type``. Updates and sends do not recheck the plan.
     """
     cleaned_name = _require_name(name)
-    cleaned_type, stored = _require_config(type, config)
+    cleaned_type, stored = await _require_config(
+        session,
+        workspace_id,
+        type,
+        config,
+        discord_client,
+    )
     cleaned_enabled = _require_enabled(enabled)
     cleaned_mode = _require_alert_mode(alert_mode)
     await enforce_plan(session, workspace_id, ChannelAllowance(cleaned_type))
@@ -146,6 +158,7 @@ async def update_channel(
     enabled: object = _UNSET,
     channel_type: object = _UNSET,
     alert_mode: object = _UNSET,
+    discord_client: DiscordClient | None = None,
 ) -> Channel:
     """Change name, config, enabled, or alert mode. A different type is rejected.
 
@@ -155,7 +168,17 @@ async def update_channel(
     if channel_type is not _UNSET and channel_type != channel.type:
         raise InvalidChannel("Channel type cannot be changed.")
     new_name = _UNSET if name is _UNSET else _require_name(name)
-    new_config = _UNSET if config is _UNSET else _require_config(channel.type, config)[1]
+    new_config: object = _UNSET
+    if config is not _UNSET:
+        new_config = (
+            await _require_config(
+                session,
+                workspace_id,
+                channel.type,
+                config,
+                discord_client,
+            )
+        )[1]
     new_enabled = _UNSET if enabled is _UNSET else _require_enabled(enabled)
     new_mode = _UNSET if alert_mode is _UNSET else _require_alert_mode(alert_mode)
 
@@ -254,11 +277,45 @@ def _require_alert_mode(alert_mode: object) -> str:
     raise InvalidChannel("Invalid alert mode.")
 
 
-def _require_config(channel_type: object, config: object) -> tuple[str, dict[str, Any]]:
-    if not isinstance(channel_type, str) or channel_type not in _CONFIG:
+async def _require_config(
+    session: AsyncSession,
+    workspace_id: uuid.UUID,
+    channel_type: object,
+    config: object,
+    discord_client: DiscordClient | None,
+) -> tuple[str, dict[str, Any]]:
+    if not isinstance(channel_type, str) or (
+        channel_type not in _CONFIG and channel_type != ChannelType.DISCORD.value
+    ):
         raise InvalidChannel("Invalid channel type")
+    if channel_type == ChannelType.DISCORD.value:
+        return channel_type, await _discord_config(
+            session,
+            workspace_id,
+            config,
+            discord_client,
+        )
     try:
         stored = _CONFIG[channel_type](config)
     except DeliveryError as exc:
         raise InvalidChannel("Invalid channel config") from exc
     return channel_type, stored
+
+
+async def _discord_config(
+    session: AsyncSession,
+    workspace_id: uuid.UUID,
+    config: object,
+    discord_client: DiscordClient | None,
+) -> dict[str, Any]:
+    """Save a webhook or a bot channel. Discord names replace anything the client sent."""
+    client = default_discord_client if discord_client is None else discord_client
+    try:
+        return await resolve_stored_config(session, workspace_id, config, client)
+    except DeliveryError as exc:
+        raise InvalidChannel("Invalid channel config") from exc
+    except DiscordNotInServer as exc:
+        raise InvalidChannel(str(exc)) from exc
+    except DiscordNotConfigured as exc:
+        raise InvalidChannel(str(exc)) from exc
+    # DiscordUnavailable propagates. The route turns it into HTTP 502.

@@ -43,6 +43,12 @@ class Settings(BaseSettings):
     smtp_from: str = ""
     smtp_starttls: bool = True
     forwarder_poll_seconds: int = Field(default=15, gt=0)
+    # Empty token means the Discord bot is not configured. The API still starts.
+    # repr is off so a settings dump cannot print the bot token.
+    discord_token: str = Field(default="", repr=False)
+    discord_client_id: str = ""
+    discord_redirect_uri: str = "http://localhost:8000/v1/discord/callback"
+    frontend_origin: str = "http://localhost:3000"
 
     model_config = SettingsConfigDict(
         env_file=_BACKEND_ROOT / ".env",

@@ -36,6 +36,7 @@ erDiagram
     workspaces ||--o{ monitor_channel_groups : workspace_id
     monitors ||--o{ monitor_channel_groups : monitor_id
     channel_groups ||--o{ monitor_channel_groups : group_id
+    workspaces ||--o{ discord_installs : workspace_id
     workspaces ||--o{ events : workspace_id
     monitors ||--o{ events : monitor_id
     workspaces ||--o{ notifications : workspace_id
@@ -203,6 +204,14 @@ erDiagram
         timestamptz created_at
         timestamptz updated_at
     }
+    discord_installs {
+        uuid id PK
+        uuid workspace_id FK
+        text guild_id
+        text guild_name
+        timestamptz created_at
+        timestamptz updated_at
+    }
     events {
         uuid id PK
         uuid workspace_id FK
@@ -302,6 +311,9 @@ erDiagram
 | monitor_channel_groups | `uq_monitor_channel_groups_monitor_id_group_id` | monitor_id, group_id | unique |
 | monitor_channel_groups | `ix_monitor_channel_groups_group_id` | group_id |  |
 | monitor_channel_groups | `ix_monitor_channel_groups_workspace_id` | workspace_id |  |
+| discord_installs | `pk_discord_installs` | id | primary key |
+| discord_installs | `uq_discord_installs_workspace_id_guild_id` | workspace_id, guild_id | unique |
+| discord_installs | `ix_discord_installs_workspace_id` | workspace_id |  |
 | events | `pk_events` | id | primary key |
 | events | `ix_events_monitor_id` | monitor_id |  |
 | events | `ix_events_unprocessed` | created_at | partial: processed_at IS NULL |

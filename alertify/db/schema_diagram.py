@@ -38,6 +38,7 @@ _TABLE_ORDER = (
     "channel_groups",
     "channel_group_channels",
     "monitor_channel_groups",
+    "discord_installs",
     "events",
     "notifications",
     "notification_attempts",

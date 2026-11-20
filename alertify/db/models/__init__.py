@@ -1,6 +1,7 @@
 """All tables. Importing this package registers them on ``Base.metadata``."""
 
 from alertify.db.models.delivery import Channel, Event, Notification, NotificationAttempt
+from alertify.db.models.discord import DiscordInstall
 from alertify.db.models.plan import Plan
 from alertify.db.models.enums import (
     AlertMode,
@@ -43,6 +44,7 @@ __all__ = [
     "ChannelGroupChannel",
     "ChannelType",
     "CheckType",
+    "DiscordInstall",
     "Event",
     "EventType",
     "Incident",

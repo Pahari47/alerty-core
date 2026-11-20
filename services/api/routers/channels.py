@@ -18,6 +18,8 @@ from alertify.channels import (
     send_test_alert,
     update_channel,
 )
+from alertify.discord.client import DiscordClient
+from alertify.discord.errors import DiscordUnavailable
 from alertify.notifications.errors import DeliveryError
 from alertify.plans import PlanLimit
 from services.api.channel_schemas import (
@@ -26,7 +28,7 @@ from services.api.channel_schemas import (
     ChannelUpdateRequest,
     to_channel_response,
 )
-from services.api.deps import get_session, get_workspace_context, require_write
+from services.api.deps import get_discord_client, get_session, get_workspace_context, require_write
 
 router = APIRouter(prefix="/v1/channels", tags=["channels"])
 
@@ -43,6 +45,7 @@ async def create_channel_route(
     body: ChannelCreateRequest,
     context: AuthContext = Depends(require_write),
     session: AsyncSession = Depends(get_session),
+    discord_client: DiscordClient = Depends(get_discord_client),
 ) -> ChannelResponse:
     try:
         channel = await create_channel(
@@ -53,7 +56,10 @@ async def create_channel_route(
             config=body.config,
             enabled=body.enabled,
             alert_mode=body.alert_mode,
+            discord_client=discord_client,
         )
+    except DiscordUnavailable as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
     await session.commit()
@@ -93,14 +99,18 @@ async def update_channel_route(
     body: ChannelUpdateRequest,
     context: AuthContext = Depends(require_write),
     session: AsyncSession = Depends(get_session),
+    discord_client: DiscordClient = Depends(get_discord_client),
 ) -> ChannelResponse:
     try:
         channel = await update_channel(
             session,
             context.workspace.id,
             channel_id,
+            discord_client=discord_client,
             **_updates(body),
         )
+    except DiscordUnavailable as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
     await session.commit()

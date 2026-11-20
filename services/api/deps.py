@@ -14,6 +14,7 @@ from alertify.auth.tokens import read_user_id
 from alertify.config import settings
 from alertify.db.models.enums import ApiKeyAccess
 from alertify.db.session import session_factory
+from alertify.discord.client import DiscordClient, default_discord_client
 
 _READ_ONLY_DETAIL = "This API key is read-only."
 
@@ -64,6 +65,11 @@ async def get_workspace_context(
         await session.commit()
         return context
     return await _context_from_cookie(session, session_token)
+
+
+def get_discord_client() -> DiscordClient:
+    """The process Discord client. Tests override this so they do not call Discord."""
+    return default_discord_client
 
 
 def require_write(context: AuthContext = Depends(get_workspace_context)) -> AuthContext:

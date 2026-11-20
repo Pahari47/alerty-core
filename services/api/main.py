@@ -10,6 +10,7 @@ from services.api.routers import (
     badges,
     channel_groups,
     channels,
+    discord,
     health,
     monitors,
     projects,
@@ -32,6 +33,7 @@ app.include_router(auth.router)
 app.include_router(monitors.router)
 app.include_router(projects.router)
 app.include_router(channels.router)
+app.include_router(discord.router)
 app.include_router(channel_groups.router)
 app.include_router(api_keys.router)
 app.include_router(workspace.router)
