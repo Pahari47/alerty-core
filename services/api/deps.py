@@ -15,6 +15,7 @@ from alertify.config import settings
 from alertify.db.models.enums import ApiKeyAccess
 from alertify.db.session import session_factory
 from alertify.discord.client import DiscordClient, default_discord_client
+from alertify.slack.client import SlackClient, default_slack_client
 
 _READ_ONLY_DETAIL = "This API key is read-only."
 
@@ -70,6 +71,11 @@ async def get_workspace_context(
 def get_discord_client() -> DiscordClient:
     """The process Discord client. Tests override this so they do not call Discord."""
     return default_discord_client
+
+
+def get_slack_client() -> SlackClient:
+    """The process Slack client. Tests override this so they do not call Slack."""
+    return default_slack_client
 
 
 def require_write(context: AuthContext = Depends(get_workspace_context)) -> AuthContext:

@@ -2,6 +2,7 @@
 
 from alertify.db.models.delivery import Channel, Event, Notification, NotificationAttempt
 from alertify.db.models.discord import DiscordInstall
+from alertify.db.models.slack import SlackInstall
 from alertify.db.models.plan import Plan
 from alertify.db.models.enums import (
     AlertMode,
@@ -65,6 +66,7 @@ __all__ = [
     "ReminderCadence",
     "ReportCadence",
     "ScheduleType",
+    "SlackInstall",
     "User",
     "Workspace",
     "WorkspaceMember",

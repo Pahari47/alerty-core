@@ -48,6 +48,13 @@ class Settings(BaseSettings):
     discord_token: str = Field(default="", repr=False)
     discord_client_id: str = ""
     discord_redirect_uri: str = "http://localhost:8000/v1/discord/callback"
+    # Empty client id or secret means Slack connect is not configured.
+    # The signing secret is stored and unused. Alerty does not receive Slack requests.
+    # repr is off so a settings dump cannot print the client secret or the signing secret.
+    slack_client_id: str = ""
+    slack_client_secret: str = Field(default="", repr=False)
+    slack_signing_secret: str = Field(default="", repr=False)
+    slack_redirect_uri: str = "http://localhost:8000/v1/slack/callback"
     frontend_origin: str = "http://localhost:3000"
 
     model_config = SettingsConfigDict(

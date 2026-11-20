@@ -37,6 +37,7 @@ erDiagram
     monitors ||--o{ monitor_channel_groups : monitor_id
     channel_groups ||--o{ monitor_channel_groups : group_id
     workspaces ||--o{ discord_installs : workspace_id
+    workspaces ||--o{ slack_installs : workspace_id
     workspaces ||--o{ events : workspace_id
     monitors ||--o{ events : monitor_id
     workspaces ||--o{ notifications : workspace_id
@@ -212,6 +213,17 @@ erDiagram
         timestamptz created_at
         timestamptz updated_at
     }
+    slack_installs {
+        uuid id PK
+        uuid workspace_id FK
+        text team_id
+        text team_name
+        text channel_id
+        text channel_name
+        text webhook_url
+        timestamptz created_at
+        timestamptz updated_at
+    }
     events {
         uuid id PK
         uuid workspace_id FK
@@ -314,6 +326,9 @@ erDiagram
 | discord_installs | `pk_discord_installs` | id | primary key |
 | discord_installs | `uq_discord_installs_workspace_id_guild_id` | workspace_id, guild_id | unique |
 | discord_installs | `ix_discord_installs_workspace_id` | workspace_id |  |
+| slack_installs | `pk_slack_installs` | id | primary key |
+| slack_installs | `uq_slack_installs_workspace_id_team_id_channel_id` | workspace_id, team_id, channel_id | unique |
+| slack_installs | `ix_slack_installs_workspace_id` | workspace_id |  |
 | events | `pk_events` | id | primary key |
 | events | `ix_events_monitor_id` | monitor_id |  |
 | events | `ix_events_unprocessed` | created_at | partial: processed_at IS NULL |

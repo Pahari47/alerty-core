@@ -14,6 +14,7 @@ from services.api.routers import (
     health,
     monitors,
     projects,
+    slack,
     workspace,
 )
 
@@ -34,6 +35,7 @@ app.include_router(monitors.router)
 app.include_router(projects.router)
 app.include_router(channels.router)
 app.include_router(discord.router)
+app.include_router(slack.router)
 app.include_router(channel_groups.router)
 app.include_router(api_keys.router)
 app.include_router(workspace.router)

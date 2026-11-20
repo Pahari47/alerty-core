@@ -34,6 +34,7 @@ from alertify.notifications.channels import (
 from alertify.notifications.errors import DeliveryError
 from alertify.notifications.transport import Transport, default_transport
 from alertify.plans import ChannelAllowance, enforce_plan
+from alertify.slack import resolve_stored_config as resolve_slack_config
 
 _NAME_MAX = 200
 _TEST_TEXT = "Alerty test alert."
@@ -49,7 +50,6 @@ _UNSET = _UnsetType()
 
 _CONFIG = {
     ChannelType.EMAIL.value: email.stored_config,
-    ChannelType.SLACK.value: slack.stored_config,
     ChannelType.TELEGRAM.value: telegram.stored_config,
     ChannelType.WEBHOOK.value: webhook.stored_config,
     ChannelType.NTFY.value: ntfy.stored_config,
@@ -284,9 +284,7 @@ async def _require_config(
     config: object,
     discord_client: DiscordClient | None,
 ) -> tuple[str, dict[str, Any]]:
-    if not isinstance(channel_type, str) or (
-        channel_type not in _CONFIG and channel_type != ChannelType.DISCORD.value
-    ):
+    if not isinstance(channel_type, str) or not _known_type(channel_type):
         raise InvalidChannel("Invalid channel type")
     if channel_type == ChannelType.DISCORD.value:
         return channel_type, await _discord_config(
@@ -295,11 +293,32 @@ async def _require_config(
             config,
             discord_client,
         )
+    if channel_type == ChannelType.SLACK.value:
+        return channel_type, await _slack_config(session, workspace_id, config)
     try:
         stored = _CONFIG[channel_type](config)
     except DeliveryError as exc:
         raise InvalidChannel("Invalid channel config") from exc
     return channel_type, stored
+
+
+def _known_type(channel_type: str) -> bool:
+    return channel_type in _CONFIG or channel_type in (
+        ChannelType.DISCORD.value,
+        ChannelType.SLACK.value,
+    )
+
+
+async def _slack_config(
+    session: AsyncSession,
+    workspace_id: uuid.UUID,
+    config: object,
+) -> dict[str, Any]:
+    """Save a legacy webhook or copy an install. Names come from the install row."""
+    try:
+        return await resolve_slack_config(session, workspace_id, config)
+    except DeliveryError as exc:
+        raise InvalidChannel("Invalid channel config") from exc
 
 
 async def _discord_config(
