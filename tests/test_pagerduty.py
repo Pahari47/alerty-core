@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import logging
 import uuid
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
 
@@ -16,6 +14,7 @@ from sqlalchemy import func, select
 from alertify.auth.service import signup
 from alertify.channels import deliver_test_alert
 from alertify.db.models.delivery import Channel, Event, Notification
+from alertify.db.models.identity import Workspace
 from alertify.db.models.plan import Plan
 from alertify.db.session import session_factory
 from alertify.monitors import create_monitor
@@ -28,12 +27,7 @@ from services.api.routers.channels import get_test_sender
 UTC = timezone.utc
 _PASSWORD = "correct-horse"
 _FREE_PLAN_ID = uuid.UUID("b7c1e4a0-6d28-4f5a-9c31-0a8e2f6d4b17")
-_PLAN_FIELDS = (
-    "max_monitors",
-    "min_interval_seconds",
-    "history_retention_days",
-    "allowed_channels",
-)
+_PRO_PLAN_ID = uuid.UUID("c4e8a1d0-7b39-4f6a-8d12-1b9e3a7c5d28")
 _INTERVAL = {"type": "interval", "every": 30, "unit": "minutes"}
 _NOW = datetime(2026, 3, 13, 15, 0, tzinfo=UTC)
 _LATER = datetime(2026, 3, 13, 16, 0, tzinfo=UTC)
@@ -45,7 +39,6 @@ _KEY = "pd_integration_key_secret"
 _TEST_TEXT = "Alerty test alert."
 _RUNBOOK = "Restart the backup job"
 _BODY = "disk full on the client host"
-_WITHOUT_PAGERDUTY = ["email", "slack", "telegram", "webhook", "discord", "ntfy"]
 _STORED = {"integration_key": _KEY}
 
 
@@ -105,12 +98,23 @@ def _channel(config: dict[str, Any]) -> Channel:
     )
 
 
-async def _signup(client: AsyncClient, *, email: str) -> None:
+async def _signup(client: AsyncClient, *, email: str) -> dict[str, object]:
     response = await client.post(
         "/v1/auth/signup",
         json={"name": "Ada", "email": email, "password": _PASSWORD},
     )
     assert response.status_code == 201
+    body = response.json()
+    assert isinstance(body, dict)
+    return body
+
+
+async def _set_plan(workspace_id: uuid.UUID, plan_id: uuid.UUID) -> None:
+    async with session_factory() as session:
+        workspace = await session.get(Workspace, workspace_id)
+        assert workspace is not None
+        workspace.plan_id = plan_id
+        await session.commit()
 
 
 async def _count_channels() -> int:
@@ -118,43 +122,12 @@ async def _count_channels() -> int:
         return int(await session.scalar(select(func.count()).select_from(Channel)) or 0)
 
 
-async def _plan_values() -> dict[str, object]:
-    async with session_factory() as session:
-        plan = await session.get(Plan, _FREE_PLAN_ID)
-        assert plan is not None
-        values: dict[str, object] = {}
-        for name in _PLAN_FIELDS:
-            value = getattr(plan, name)
-            if name == "allowed_channels":
-                value = list(value)
-            values[name] = value
-        return values
-
-
-async def _write_plan(**fields: object) -> None:
-    async with session_factory() as session:
-        plan = await session.get(Plan, _FREE_PLAN_ID)
-        assert plan is not None
-        for name, value in fields.items():
-            setattr(plan, name, value)
-        await session.commit()
-
-
-@asynccontextmanager
-async def _changed_plan(**fields: object) -> AsyncIterator[None]:
-    original = await _plan_values()
-    await _write_plan(**fields)
-    try:
-        yield
-    finally:
-        await _write_plan(**original)
-
-
 async def test_pagerduty_test_send_posts_a_trigger_and_hides_the_key(
     client: AsyncClient,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    await _signup(client, email="pagerduty-test@example.com")
+    signed_up = await _signup(client, email="pagerduty-test@example.com")
+    await _set_plan(uuid.UUID(str(signed_up["workspace"]["id"])), _PRO_PLAN_ID)
     created = await client.post(
         "/v1/channels",
         json={
@@ -386,7 +359,9 @@ async def test_bad_integration_key_is_rejected_and_stores_nothing(
 
 
 async def test_plan_without_pagerduty_rejects_create(client: AsyncClient) -> None:
-    await _signup(client, email="pagerduty-plan@example.com")
+    signed_up = await _signup(client, email="pagerduty-plan@example.com")
+    workspace_id = uuid.UUID(str(signed_up["workspace"]["id"]))
+    await _set_plan(workspace_id, _PRO_PLAN_ID)
     created = await client.post(
         "/v1/channels",
         json={"name": "Ops pagerduty", "type": "pagerduty", "config": _STORED},
@@ -395,32 +370,32 @@ async def test_plan_without_pagerduty_rejects_create(client: AsyncClient) -> Non
     channel_id = created.json()["id"]
     before = await _count_channels()
 
-    async with _changed_plan(allowed_channels=_WITHOUT_PAGERDUTY):
-        rejected = await client.post(
-            "/v1/channels",
-            json={"name": "Other pagerduty", "type": "pagerduty", "config": _STORED},
-        )
-        assert rejected.status_code == 400
-        assert rejected.json() == {"detail": "Plan does not allow pagerduty channels."}
-        assert await _count_channels() == before
+    await _set_plan(workspace_id, _FREE_PLAN_ID)
+    rejected = await client.post(
+        "/v1/channels",
+        json={"name": "Other pagerduty", "type": "pagerduty", "config": _STORED},
+    )
+    assert rejected.status_code == 400
+    assert rejected.json() == {"detail": "Plan does not allow pagerduty channels."}
+    assert await _count_channels() == before
 
-        renamed = await client.patch(
-            f"/v1/channels/{channel_id}",
-            json={"name": "Still pagerduty"},
-        )
-        assert renamed.status_code == 200
-        assert renamed.json()["name"] == "Still pagerduty"
-        assert renamed.json()["type"] == "pagerduty"
+    renamed = await client.patch(
+        f"/v1/channels/{channel_id}",
+        json={"name": "Still pagerduty"},
+    )
+    assert renamed.status_code == 200
+    assert renamed.json()["name"] == "Still pagerduty"
+    assert renamed.json()["type"] == "pagerduty"
 
-        calls: list[uuid.UUID] = []
+    calls: list[uuid.UUID] = []
 
-        async def sender(channel: Channel) -> None:
-            calls.append(channel.id)
+    async def sender(channel: Channel) -> None:
+        calls.append(channel.id)
 
-        app.dependency_overrides[get_test_sender] = lambda: sender
-        tested = await client.post(f"/v1/channels/{channel_id}/test")
-        assert tested.status_code == 204
-        assert calls == [uuid.UUID(channel_id)]
+    app.dependency_overrides[get_test_sender] = lambda: sender
+    tested = await client.post(f"/v1/channels/{channel_id}/test")
+    assert tested.status_code == 204
+    assert calls == [uuid.UUID(channel_id)]
 
 
 async def test_free_plan_excludes_pagerduty() -> None:

@@ -15,6 +15,7 @@ from sqlalchemy import func, select
 
 from alertify.auth.service import signup
 from alertify.db.models.delivery import Channel, Event, Notification
+from alertify.db.models.identity import Workspace
 from alertify.db.models.plan import Plan
 from alertify.db.session import session_factory
 from alertify.monitors import create_monitor
@@ -26,6 +27,7 @@ from alertify.notifications.message import AlertMessage
 UTC = timezone.utc
 _PASSWORD = "correct-horse"
 _FREE_PLAN_ID = uuid.UUID("b7c1e4a0-6d28-4f5a-9c31-0a8e2f6d4b17")
+_PRO_PLAN_ID = uuid.UUID("c4e8a1d0-7b39-4f6a-8d12-1b9e3a7c5d28")
 _PLAN_FIELDS = (
     "max_monitors",
     "min_interval_seconds",
@@ -123,12 +125,23 @@ def _channel(config: dict[str, Any]) -> Channel:
     )
 
 
-async def _signup(client: AsyncClient, *, email: str) -> None:
+async def _signup(client: AsyncClient, *, email: str) -> dict[str, object]:
     response = await client.post(
         "/v1/auth/signup",
         json={"name": "Ada", "email": email, "password": _PASSWORD},
     )
     assert response.status_code == 201
+    body = response.json()
+    assert isinstance(body, dict)
+    return body
+
+
+async def _set_plan(workspace_id: uuid.UUID, plan_id: uuid.UUID) -> None:
+    async with session_factory() as session:
+        workspace = await session.get(Workspace, workspace_id)
+        assert workspace is not None
+        workspace.plan_id = plan_id
+        await session.commit()
 
 
 async def _count_channels() -> int:
@@ -178,7 +191,8 @@ async def test_create_stores_the_url_and_the_test_route_notifies(
     caplog: pytest.LogCaptureFixture,
     apprise_calls: _Calls,
 ) -> None:
-    await _signup(client, email="apprise-test@example.com")
+    signed_up = await _signup(client, email="apprise-test@example.com")
+    await _set_plan(uuid.UUID(str(signed_up["workspace"]["id"])), _PRO_PLAN_ID)
     with caplog.at_level(logging.DEBUG):
         created = await client.post(
             "/v1/channels",
