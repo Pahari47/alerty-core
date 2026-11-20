@@ -3,11 +3,15 @@
 A channel with ``channel_id`` is posted by the process bot. A channel with
 ``webhook_url`` and no channel id keeps the incoming webhook. The bot token
 and the webhook URL are never logged.
+
+The snowflake check lives here. Importing ``alertify.discord`` would load
+the connect service, which imports ``stored_config`` from this module.
 """
+
+import re
 
 from alertify.config import settings
 from alertify.db.models.delivery import Channel
-from alertify.discord.snowflake import is_snowflake
 from alertify.notifications.channels._url import require_http_url
 from alertify.notifications.errors import DeliveryError
 from alertify.notifications.message import ChannelMessage
@@ -18,6 +22,7 @@ from alertify.notifications.transport import Transport, raise_for_status
 # characters and nothing more.
 _CONTENT_LIMIT = 2000
 _MESSAGES = "https://discord.com/api/v10/channels/{channel_id}/messages"
+_SNOWFLAKE = re.compile(r"[0-9]{17,20}")
 
 
 async def send(message: ChannelMessage, channel: Channel, transport: Transport) -> None:
@@ -45,7 +50,7 @@ def stored_config(config: object) -> dict[str, str]:
 
 
 async def _send_bot(message: ChannelMessage, channel_id: str, transport: Transport) -> None:
-    if not is_snowflake(channel_id):
+    if not _is_snowflake(channel_id):
         raise DeliveryError("Invalid channel config", retryable=False)
     token = settings.discord_token
     if not token:
@@ -57,6 +62,10 @@ async def _send_bot(message: ChannelMessage, channel_id: str, transport: Transpo
         headers={"Authorization": f"Bot {token}"},
     )
     raise_for_status(response.status_code)
+
+
+def _is_snowflake(value: object) -> bool:
+    return isinstance(value, str) and _SNOWFLAKE.fullmatch(value) is not None
 
 
 def _content(text: str) -> str:
