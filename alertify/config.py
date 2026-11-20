@@ -56,6 +56,12 @@ class Settings(BaseSettings):
     slack_signing_secret: str = Field(default="", repr=False)
     slack_redirect_uri: str = "http://localhost:8000/v1/slack/callback"
     frontend_origin: str = "http://localhost:3000"
+    # Empty token means the Telegram bot is not configured. The API still starts.
+    # repr is off so a settings dump cannot print the bot token or the webhook secret.
+    telegram_bot_token: str = Field(default="", repr=False)
+    telegram_bot_username: str = ""
+    telegram_webhook_secret: str = Field(default="", repr=False)
+    telegram_webhook_url: str = ""
 
     model_config = SettingsConfigDict(
         env_file=_BACKEND_ROOT / ".env",

@@ -9,6 +9,7 @@ import pytest
 from sqlalchemy import func, select
 
 from alertify.auth.service import signup
+from alertify.channel_groups import create_channel_group
 from alertify.channels import create_channel, delete_channel
 from alertify.db.models.delivery import Channel, Event
 from alertify.db.models.monitoring import Monitor, MonitorChannel
@@ -17,10 +18,13 @@ from alertify.monitors import (
     InvalidMonitor,
     MonitorNotFound,
     channel_ids_by_monitor,
+    channels_for_alert,
     create_monitor,
     list_monitor_channel_ids,
     replace_monitor_channels,
+    replace_monitor_groups,
 )
+from alertify.projects import create_project
 
 UTC = timezone.utc
 _PASSWORD = "correct-horse"
@@ -340,3 +344,145 @@ async def test_deleting_a_channel_removes_membership_and_leaves_customized() -> 
     assert row["channels_customized"] is True
     assert row["status"] == "new"
     assert await _event_count(monitor_id) == 0
+
+
+async def _alert_ids(workspace_id: uuid.UUID, monitor_id: uuid.UUID) -> set[uuid.UUID]:
+    async with session_factory() as session:
+        channels = await channels_for_alert(session, workspace_id, monitor_id)
+        return {channel.id for channel in channels}
+
+
+async def test_default_set_skips_another_projects_telegram() -> None:
+    async with session_factory() as session:
+        created = await signup(session, "Ada", "telegram-set@example.com", _PASSWORD)
+        billing = await create_project(session, created.workspace.id, "Billing")
+        ops = await create_project(session, created.workspace.id, "Ops")
+        await session.commit()
+        workspace_id = created.workspace.id
+        billing_id = billing.id
+        ops_id = ops.id
+
+    billing_monitor = await _project_monitor(workspace_id, billing_id, "Billing job")
+    ops_monitor = await _project_monitor(workspace_id, ops_id, "Ops job")
+    unassigned = await _project_monitor(workspace_id, None, "Loose job")
+    slack = await _channel(workspace_id, name="Slack")
+    legacy = await _channel(
+        workspace_id,
+        name="Legacy telegram",
+        channel_type="telegram",
+        config={"bot_token": "123:legacy", "chat_id": "42"},
+    )
+    billing_chat = await _stored_channel(
+        workspace_id,
+        name="Billing chat",
+        config={
+            "chat_id": "-1001",
+            "chat_title": "Billing",
+            "chat_type": "supergroup",
+            "project_id": str(billing_id),
+        },
+    )
+    ops_chat = await _stored_channel(
+        workspace_id,
+        name="Ops chat",
+        config={
+            "chat_id": "-1002",
+            "chat_title": "Ops",
+            "chat_type": "supergroup",
+            "project_id": str(ops_id),
+        },
+    )
+    quiet = await _stored_channel(
+        workspace_id,
+        name="Quiet billing",
+        enabled=False,
+        config={
+            "chat_id": "-1003",
+            "chat_title": "Quiet",
+            "chat_type": "supergroup",
+            "project_id": str(billing_id),
+        },
+    )
+    mail = await _stored_channel(
+        workspace_id,
+        name="Mail",
+        channel_type="email",
+        config={"to": "ada@example.com", "project_id": str(ops_id)},
+    )
+
+    billing_ids = await _alert_ids(workspace_id, billing_monitor)
+    assert billing_chat in billing_ids
+    assert legacy in billing_ids
+    assert slack in billing_ids
+    assert mail in billing_ids
+    assert ops_chat not in billing_ids
+    assert quiet not in billing_ids
+
+    unassigned_ids = await _alert_ids(workspace_id, unassigned)
+    assert legacy in unassigned_ids
+    assert slack in unassigned_ids
+    assert mail in unassigned_ids
+    assert billing_chat not in unassigned_ids
+    assert ops_chat not in unassigned_ids
+
+    await _replace(workspace_id, ops_monitor, [billing_chat])
+    assert await _alert_ids(workspace_id, ops_monitor) == {billing_chat}
+    assert (await _monitor_row(ops_monitor))["channels_customized"] is True
+
+    grouped = await _project_monitor(workspace_id, ops_id, "Grouped job")
+    async with session_factory() as session:
+        group = await create_channel_group(
+            session,
+            workspace_id,
+            name="Cross project",
+            channel_ids=[billing_chat],
+        )
+        await replace_monitor_groups(session, workspace_id, grouped, [group.id])
+        await session.commit()
+    assert await _alert_ids(workspace_id, grouped) == {billing_chat}
+
+    empty = await _project_monitor(workspace_id, billing_id, "Empty set")
+    await _replace(workspace_id, empty, [])
+    assert await _alert_ids(workspace_id, empty) == set()
+
+
+async def _project_monitor(
+    workspace_id: uuid.UUID,
+    project_id: uuid.UUID | None,
+    name: str,
+) -> uuid.UUID:
+    async with session_factory() as session:
+        monitor = await create_monitor(
+            session,
+            workspace_id,
+            name=name,
+            grace_period_seconds=300,
+            project_id=project_id,
+            tags=[],
+            schedule=_INTERVAL,
+            now=_NOW,
+        )
+        await session.commit()
+        return monitor.id
+
+
+async def _stored_channel(
+    workspace_id: uuid.UUID,
+    *,
+    name: str,
+    config: dict[str, str],
+    enabled: bool = True,
+    channel_type: str = "telegram",
+) -> uuid.UUID:
+    async with session_factory() as session:
+        channel = Channel(
+            workspace_id=workspace_id,
+            name=name,
+            type=channel_type,
+            config=config,
+            enabled=enabled,
+        )
+        session.add(channel)
+        await session.flush()
+        await session.commit()
+        return channel.id

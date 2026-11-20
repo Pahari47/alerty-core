@@ -1,9 +1,13 @@
 """Client-facing HTTP. Run with ``uvicorn services.api.main:app``."""
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from alertify.config import settings
+from alertify.telegram import default_telegram_client, start_telegram_bot
 from services.api.routers import (
     api_keys,
     auth,
@@ -15,10 +19,23 @@ from services.api.routers import (
     monitors,
     projects,
     slack,
+    telegram,
     workspace,
 )
 
-app = FastAPI(title=settings.app_name)
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """Register the Telegram webhook, or poll, for this process only."""
+    poller = await start_telegram_bot(default_telegram_client)
+    try:
+        yield
+    finally:
+        if poller is not None:
+            await poller.stop()
+
+
+app = FastAPI(title=settings.app_name, lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -36,6 +53,7 @@ app.include_router(projects.router)
 app.include_router(channels.router)
 app.include_router(discord.router)
 app.include_router(slack.router)
+app.include_router(telegram.router)
 app.include_router(channel_groups.router)
 app.include_router(api_keys.router)
 app.include_router(workspace.router)

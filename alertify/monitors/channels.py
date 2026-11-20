@@ -11,10 +11,11 @@ does not commit.
 import uuid
 from collections.abc import Sequence
 
-from sqlalchemy import or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from alertify.db.models.delivery import Channel
+from alertify.db.models.enums import ChannelType
 from alertify.db.models.monitoring import (
     ChannelGroup,
     ChannelGroupChannel,
@@ -77,11 +78,15 @@ async def channels_for_alert(
 
     Read when the notification rows are inserted. No attached group and a set
     that was never replaced is every enabled channel in the workspace,
-    including one created after the monitor. After a replace, or when any
-    group is attached, each distinct channel that is still enabled and is
-    either stored on the monitor or a current member of an attached group is
-    returned. An empty group adds nothing. A disabled channel is skipped.
-    Ordered by channel created_at then id.
+    including one created after the monitor, except a telegram channel whose
+    ``project_id`` is set and is not this monitor's project. A monitor with
+    no project does not get those chats. A telegram channel with no
+    ``project_id`` stays in the set. After a replace, or when any group is
+    attached, each distinct channel that is still enabled and is either
+    stored on the monitor or a current member of an attached group is
+    returned, including a telegram chat from another project. An empty group
+    adds nothing. A disabled channel is skipped. Ordered by channel
+    created_at then id.
     """
     monitor = await get_monitor(session, workspace_id, monitor_id)
     attached = await session.scalar(
@@ -96,6 +101,7 @@ async def channels_for_alert(
         statement = select(Channel).where(
             Channel.workspace_id == workspace_id,
             Channel.enabled.is_(True),
+            _included_in_default_set(monitor),
         )
     else:
         stored_ids = select(MonitorChannel.channel_id).where(
@@ -182,6 +188,26 @@ async def channel_ids_by_monitor(
             continue
         result[monitor_id].append(channel_id)
     return result
+
+
+def _included_in_default_set(monitor: Monitor):
+    """True for every channel except another project's telegram chat.
+
+    ``project_id`` is read from config. A missing or blank value is not a
+    project, so a legacy telegram row stays in the default set. Other
+    channel types are unchanged.
+    """
+    project_text = func.nullif(
+        func.btrim(func.jsonb_extract_path_text(Channel.config, "project_id")),
+        "",
+    )
+    scoped = and_(
+        Channel.type == ChannelType.TELEGRAM.value,
+        project_text.is_not(None),
+    )
+    if monitor.project_id is None:
+        return ~scoped
+    return or_(~scoped, project_text == str(monitor.project_id))
 
 
 def _require_channel_ids(channel_ids: object) -> list[uuid.UUID]:
