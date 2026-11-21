@@ -16,7 +16,8 @@ from alertify.workspaces import (
     update_reminder,
     update_report,
 )
-from services.api.deps import get_session, get_workspace_context, require_write
+from services.api.deps import get_session
+from services.api.limits import limit_ping_key, limit_read, limit_write
 from services.api.workspace_schemas import WorkspaceSettingsRequest, WorkspaceSettingsResponse
 
 router = APIRouter(prefix="/v1/workspace", tags=["workspace"])
@@ -26,7 +27,7 @@ _OWNER_DETAIL = "Only an owner can change the workspace."
 
 @router.get("", response_model=WorkspaceSettingsResponse)
 async def get_workspace(
-    context: AuthContext = Depends(get_workspace_context),
+    context: AuthContext = Depends(limit_read),
 ) -> WorkspaceSettingsResponse:
     return _response(context.workspace, reveal_secrets=context.is_write)
 
@@ -34,7 +35,7 @@ async def get_workspace(
 @router.patch("", response_model=WorkspaceSettingsResponse)
 async def patch_workspace(
     body: WorkspaceSettingsRequest,
-    context: AuthContext = Depends(require_write),
+    context: AuthContext = Depends(limit_write),
     session: AsyncSession = Depends(get_session),
 ) -> WorkspaceSettingsResponse:
     if context.role != MemberRole.OWNER.value:
@@ -53,9 +54,11 @@ async def patch_workspace(
 
 @router.post("/ping-key", status_code=201, response_model=WorkspaceSettingsResponse)
 async def create_ping_key(
-    context: AuthContext = Depends(require_write),
+    context: AuthContext = Depends(limit_ping_key),
     session: AsyncSession = Depends(get_session),
 ) -> WorkspaceSettingsResponse:
+    if context.role != MemberRole.OWNER.value:
+        raise HTTPException(status_code=403, detail=_OWNER_DETAIL)
     try:
         workspace = await generate_workspace_ping_key(session, context.workspace.id)
     except PingKeyExists as exc:
@@ -67,9 +70,11 @@ async def create_ping_key(
 
 @router.post("/ping-key/regenerate", response_model=WorkspaceSettingsResponse)
 async def regenerate_ping_key(
-    context: AuthContext = Depends(require_write),
+    context: AuthContext = Depends(limit_ping_key),
     session: AsyncSession = Depends(get_session),
 ) -> WorkspaceSettingsResponse:
+    if context.role != MemberRole.OWNER.value:
+        raise HTTPException(status_code=403, detail=_OWNER_DETAIL)
     try:
         workspace = await regenerate_workspace_ping_key(session, context.workspace.id)
     except PingKeyNotFound as exc:

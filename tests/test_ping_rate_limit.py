@@ -41,16 +41,16 @@ def test_each_key_has_its_own_full_bucket() -> None:
     assert limiter.allow("beta") is False
 
 
-def test_the_100_001st_new_key_forgets_the_oldest() -> None:
+def test_a_full_map_refuses_a_new_key_and_keeps_the_existing_bucket() -> None:
     limiter = PingRateLimiter(burst=1, clock=_Clock())
     oldest = "oldest"
     assert limiter.allow(oldest) is True
-    # Leave it empty so a later True means the key was forgotten, not reused.
+    # Leave it empty so a later True would mean the key was reset to full.
     assert limiter.allow(oldest) is False
     for index in range(100_000 - 1):
         limiter.allow(f"key-{index}")
-    assert limiter.allow("one-more") is True
-    assert limiter.allow(oldest) is True
+    assert limiter.allow("one-more") is False
+    assert limiter.allow(oldest) is False
 
 
 def test_updating_an_existing_key_does_not_drop_it() -> None:
@@ -61,5 +61,35 @@ def test_updating_an_existing_key_does_not_drop_it() -> None:
     for index in range(100_000 - 1):
         limiter.allow(f"key-{index}")
     assert limiter.allow(oldest) is False
-    assert limiter.allow("fresh") is True
+    assert limiter.allow("fresh") is False
     assert limiter.allow(oldest) is False
+
+
+def test_an_idle_key_expires_and_no_longer_counts_toward_the_cap() -> None:
+    clock = _Clock()
+    limiter = PingRateLimiter(burst=1, max_keys=1, idle_seconds=600, clock=clock)
+    assert limiter.allow("old") is True
+    assert limiter.allow("other") is False
+    clock.now += 600
+    assert limiter.allow("other") is True
+    assert limiter.allow("old") is False
+
+
+def test_retry_after_is_at_least_one_second_when_denied() -> None:
+    clock = _Clock()
+    limiter = PingRateLimiter(per_minute=60, burst=1, clock=clock)
+    assert limiter.allow("alpha") is True
+    assert limiter.allow("alpha") is False
+    assert limiter.retry_after("alpha") == 1
+    clock.now += 0.2
+    assert limiter.retry_after("alpha") == 1
+
+
+def test_an_hourly_budget_refills_by_the_second() -> None:
+    clock = _Clock()
+    limiter = PingRateLimiter(per_second=5 / 3600, burst=5, clock=clock)
+    for _ in range(5):
+        assert limiter.allow("email") is True
+    assert limiter.allow("email") is False
+    clock.now += 3600 / 5
+    assert limiter.allow("email") is True

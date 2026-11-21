@@ -1108,7 +1108,7 @@ async def test_downgrade_restores_the_previous_free_plan_and_keeps_the_monitor(
         assert agency is not None
         assert agency.name == "MAX"
     try:
-        _run_alembic("downgrade", "-1")
+        _run_alembic("downgrade", "e2b7c4a91d58")
         async with session_factory() as session:
             agency = await session.scalar(select(Plan).where(Plan.code == "agency"))
             monitor = await session.get(Monitor, monitor_id)
@@ -1116,7 +1116,7 @@ async def test_downgrade_restores_the_previous_free_plan_and_keeps_the_monitor(
             assert agency.code == "agency"
             assert agency.name == "Agency"
             assert monitor is not None
-        _run_alembic("downgrade", "-1")
+        _run_alembic("downgrade", "c7a2e9d14f63")
         async with session_factory() as session:
             codes = set(await session.scalars(select(Plan.code)))
             free = await session.scalar(select(Plan).where(Plan.code == "free"))

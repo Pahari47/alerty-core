@@ -615,10 +615,16 @@ async def test_callback_denied_bad_state_and_upsert_are_workspace_scoped(
         await session.commit()
         workspace_id = row.workspace_id
 
-    _allow(discord_api, _GUILD, "  Renamed guild  ")
-    again = await client.get(
+    replay = await client.get(
         "/v1/discord/callback",
         params={"state": state, "guild_id": _GUILD},
+    )
+    assert replay.headers["location"].endswith("/channels?discord=error")
+    _allow(discord_api, _GUILD, "  Renamed guild  ")
+    _url, query = await _connect(client)
+    again = await client.get(
+        "/v1/discord/callback",
+        params={"state": query["state"][0], "guild_id": _GUILD},
     )
     assert again.headers["location"].endswith(f"discord=connected&guild={_GUILD}")
     assert await _install_count() == 1
@@ -658,9 +664,10 @@ async def test_callback_rejects_a_guild_the_bot_cannot_see(
     )
     assert missing.headers["location"].endswith("/channels?discord=error")
     assert discord_api.calls == []
+    _url, query = await _connect(client)
     gone = await client.get(
         "/v1/discord/callback",
-        params={"state": state, "guild_id": _GUILD},
+        params={"state": query["state"][0], "guild_id": _GUILD},
     )
     assert gone.headers["location"].endswith("/channels?discord=error")
     assert discord_api.calls == [f"/guilds/{_GUILD}"]
@@ -672,12 +679,12 @@ async def test_channel_list_filters_type_and_hides_unknown_guilds(
     discord_api: FakeDiscord,
 ) -> None:
     await _signup(client, email="discord-list@example.com")
-    _url, query = await _connect(client)
     _allow(discord_api, _GUILD, "Alpha")
     _allow(discord_api, _GUILD_ALT, "Alpha")
     beta = "100000000000000003"
     _allow(discord_api, beta, "Beta")
     for guild_id in (_GUILD_ALT, _GUILD, beta):
+        _url, query = await _connect(client)
         response = await client.get(
             "/v1/discord/callback",
             params={"state": query["state"][0], "guild_id": guild_id},

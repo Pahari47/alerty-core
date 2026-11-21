@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from apprise import Apprise
 
 from alertify.db.models.delivery import Channel
+from alertify.notifications.channels._url import require_apprise_url
 from alertify.notifications.errors import DeliveryError
 from alertify.notifications.message import ChannelMessage
 from alertify.notifications.transport import Transport
@@ -64,7 +65,12 @@ def _url(config: object) -> str:
 
 
 def _load(url: str) -> Apprise:
-    """Return an instance that accepted ``url``. A refusal is permanent."""
+    """Return an instance that accepted ``url``. A refusal is permanent.
+
+    A local scheme, or a host that is not a public address, is rejected
+    before Apprise sees the URL. The URL is not logged.
+    """
+    require_apprise_url(url)
     service = Apprise()
     try:
         with _silence_apprise():

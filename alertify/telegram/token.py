@@ -19,6 +19,9 @@ _PURPOSE = "telegram-connect"
 _TTL_SECONDS = 24 * 60 * 60
 _MAX_TOKEN_LENGTH = 4000
 _URLSAFE = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+# Nonce -> expiry timestamp. A restart forgets the set, so a token can be
+# read again until its original expiry. The token itself is not stored.
+_used_nonces: dict[str, int] = {}
 
 
 @dataclass(frozen=True)
@@ -62,8 +65,14 @@ def read_connect_token(
     *,
     secret: str,
     now: datetime | None = None,
+    consume: bool = True,
 ) -> TelegramConnectToken | None:
-    """Return the payload when the signature, purpose, and expiry all hold."""
+    """Return the payload when the signature, purpose, and expiry all hold.
+
+    ``consume`` marks the nonce used. A later consuming or peeking read of
+    that nonce is invalid until the process restarts. A peek does not mark
+    the nonce, so a preview can run before connect.
+    """
     if not isinstance(token, str) or not token or len(token) > _MAX_TOKEN_LENGTH:
         return None
     parts = token.split(".")
@@ -76,10 +85,10 @@ def read_connect_token(
     expected = hmac.new(_secret_bytes(secret), body, hashlib.sha256).digest()
     if len(signature) != len(expected) or not hmac.compare_digest(signature, expected):
         return None
-    return _payload(body, now or datetime.now(timezone.utc))
+    return _payload(body, now or datetime.now(timezone.utc), consume=consume)
 
 
-def _payload(body: bytes, now: datetime) -> TelegramConnectToken | None:
+def _payload(body: bytes, now: datetime, *, consume: bool) -> TelegramConnectToken | None:
     try:
         payload = json.loads(body)
     except json.JSONDecodeError:
@@ -93,6 +102,11 @@ def _payload(body: bytes, now: datetime) -> TelegramConnectToken | None:
     if not isinstance(nonce, str) or not nonce:
         return None
     if int(now.timestamp()) >= exp:
+        return None
+    if consume:
+        if not _accept_nonce(nonce, exp, now):
+            return None
+    elif _nonce_used(nonce, now):
         return None
     chat_id = payload.get("chat_id")
     chat_type = payload.get("chat_type")
@@ -112,6 +126,27 @@ def _payload(body: bytes, now: datetime) -> TelegramConnectToken | None:
         message_thread_id=thread_id,
         expires_at=datetime.fromtimestamp(exp, tz=timezone.utc),
     )
+
+
+def _accept_nonce(nonce: str, exp: int, now: datetime) -> bool:
+    """True the first time this nonce is accepted. Later reads are invalid."""
+    _drop_expired(now)
+    if nonce in _used_nonces:
+        return False
+    _used_nonces[nonce] = exp
+    return True
+
+
+def _nonce_used(nonce: str, now: datetime) -> bool:
+    _drop_expired(now)
+    return nonce in _used_nonces
+
+
+def _drop_expired(now: datetime) -> None:
+    current = int(now.timestamp())
+    stale = [item for item, expires in _used_nonces.items() if current >= expires]
+    for item in stale:
+        del _used_nonces[item]
 
 
 def _secret_bytes(secret: str) -> bytes:

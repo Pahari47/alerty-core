@@ -10,6 +10,7 @@ from typing import Any, Protocol
 
 import httpx
 
+from alertify.notifications.channels._url import require_http_url
 from alertify.notifications.errors import DeliveryError
 
 _TIMEOUT_SECONDS = 10.0
@@ -96,6 +97,10 @@ class HttpxSmtpTransport:
         headers: dict[str, str] | None = None,
     ) -> HttpResponse:
         _silence_http_logs()
+        try:
+            require_http_url(url, https_only=False)
+        except DeliveryError:
+            raise DeliveryError("Invalid channel config", retryable=False) from None
         try:
             async with self._client_factory() as client:
                 response = await client.request(method, url, json=json, headers=headers)

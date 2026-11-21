@@ -37,7 +37,13 @@ from services.api.billing_schemas import (
     SubscriptionResponse,
     UsageResponse,
 )
-from services.api.deps import get_billing_session, get_dodo_client, get_session
+from services.api.deps import get_dodo_client, get_session
+from services.api.limits import (
+    limit_billing,
+    limit_billing_read,
+    limit_billing_webhook,
+    limit_plans,
+)
 
 router = APIRouter(prefix="/v1/billing", tags=["billing"])
 plans_router = APIRouter(prefix="/v1", tags=["plans"])
@@ -48,7 +54,10 @@ _DOMAIN_ERRORS = (BillingNotConfigured, PlanAlreadyActive, NoBillingAccount)
 
 
 @plans_router.get("/plans", response_model=PlansResponse)
-async def get_plans(session: AsyncSession = Depends(get_session)) -> PlansResponse:
+async def get_plans(
+    _: None = Depends(limit_plans),
+    session: AsyncSession = Depends(get_session),
+) -> PlansResponse:
     """No session and no API key. A bearer token is ignored, so last_used_at stays unset."""
     rows = await list_public_plans(session)
     return PlansResponse(
@@ -71,7 +80,7 @@ async def get_plans(session: AsyncSession = Depends(get_session)) -> PlansRespon
 
 @router.get("", response_model=BillingResponse)
 async def get_billing(
-    context: AuthContext = Depends(get_billing_session),
+    context: AuthContext = Depends(limit_billing_read),
     session: AsyncSession = Depends(get_session),
 ) -> BillingResponse:
     snapshot = await billing_snapshot(session, context.workspace.id)
@@ -81,7 +90,7 @@ async def get_billing(
 @router.post("/checkout", response_model=CheckoutResponse)
 async def checkout(
     body: CheckoutRequest,
-    context: AuthContext = Depends(get_billing_session),
+    context: AuthContext = Depends(limit_billing),
     session: AsyncSession = Depends(get_session),
     client: DodoClient = Depends(get_dodo_client),
 ) -> CheckoutResponse:
@@ -107,7 +116,7 @@ async def checkout(
 @router.post("/confirm", response_model=BillingResponse)
 async def confirm(
     body: ConfirmRequest,
-    context: AuthContext = Depends(get_billing_session),
+    context: AuthContext = Depends(limit_billing),
     session: AsyncSession = Depends(get_session),
     client: DodoClient = Depends(get_dodo_client),
 ) -> BillingResponse:
@@ -131,7 +140,7 @@ async def confirm(
 
 @router.post("/portal", response_model=PortalResponse)
 async def portal(
-    context: AuthContext = Depends(get_billing_session),
+    context: AuthContext = Depends(limit_billing),
     session: AsyncSession = Depends(get_session),
     client: DodoClient = Depends(get_dodo_client),
 ) -> PortalResponse:
@@ -146,7 +155,7 @@ async def portal(
     return PortalResponse(url=url)
 
 
-@router.post("/webhook")
+@router.post("/webhook", dependencies=[Depends(limit_billing_webhook)])
 async def webhook(
     request: Request,
     session: AsyncSession = Depends(get_session),

@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from alertify.badges import BadgeNotFound, resolve_badge
 from services.api.badge_drawing import render_badge_svg, shield_color
 from services.api.deps import get_session
+from services.api.limits import limit_badge
 
 router = APIRouter(tags=["badges"])
 
@@ -20,6 +21,7 @@ _CACHE = {"Cache-Control": "no-cache"}
 @router.get("/badge/{token}")
 async def get_badge(
     token: str,
+    _: None = Depends(limit_badge),
     badge_format: Annotated[str | None, Query(alias="format")] = None,
     session: AsyncSession = Depends(get_session),
 ) -> Response:

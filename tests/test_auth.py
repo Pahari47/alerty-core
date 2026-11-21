@@ -189,8 +189,9 @@ async def test_signup_stores_hash_creates_owner_workspace_and_cookie(
 
     token = _assert_session_cookie(response, secure=False)
     payload = jwt.decode(token, settings.auth_secret, algorithms=["HS256"])
-    assert set(payload) == {"sub", "iat", "exp"}
+    assert set(payload) == {"sub", "ver", "iat", "exp"}
     assert payload["sub"] == body["user"]["id"]
+    assert payload["ver"] == 0
 
     me = await client.get("/v1/auth/me")
     assert me.status_code == 200
@@ -405,8 +406,9 @@ async def test_google_links_existing_email_and_rejects_a_different_sub(
     assert user is not None
     assert user.google_sub == "sub-ada"
     assert user.name == "Ada Lovelace"
-    assert user.password_hash is not None
-    assert password_matches(_PASSWORD, user.password_hash)
+    assert user.password_hash is None
+    assert user.email_verified_at is not None
+    assert user.session_version == 1
 
     google_identities["other"] = GoogleClaims(
         sub="sub-other",

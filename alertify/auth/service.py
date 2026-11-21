@@ -2,6 +2,7 @@
 
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 from sqlalchemy import case, select
 from sqlalchemy.exc import IntegrityError
@@ -10,8 +11,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from alertify.auth.errors import (
     EmailAlreadyExists,
     GoogleAccountConflict,
+    GoogleEmailMismatch,
     GoogleEmailNotVerified,
+    GooglePasswordRequired,
     GoogleSignInFailed,
+    InvalidAccountToken,
     InvalidCredentials,
 )
 from alertify.auth.google import GoogleClaims
@@ -116,8 +120,11 @@ async def sign_in_with_google(session: AsyncSession, claims: GoogleClaims) -> Au
         raise GoogleEmailNotVerified
 
     email = raw_email.lower()
+    now = datetime.now(timezone.utc)
     by_sub = await session.scalar(select(User).where(User.google_sub == sub))
     if by_sub is not None:
+        if by_sub.email_verified_at is None:
+            by_sub.email_verified_at = now
         _remember_picture(by_sub, claims)
         await session.flush()
         return await _existing_context(session, by_sub)
@@ -129,7 +136,12 @@ async def sign_in_with_google(session: AsyncSession, claims: GoogleClaims) -> Au
         if by_email.google_sub is not None and by_email.google_sub != sub:
             raise GoogleAccountConflict
         if by_email.google_sub is None:
+            if by_email.email_verified_at is not None:
+                raise GooglePasswordRequired
             by_email.google_sub = sub
+            by_email.email_verified_at = now
+            by_email.password_hash = None
+            by_email.session_version = by_email.session_version + 1
             try:
                 await session.flush()
             except IntegrityError as exc:
@@ -146,6 +158,7 @@ async def sign_in_with_google(session: AsyncSession, claims: GoogleClaims) -> Au
         password_hash=None,
         google_sub=sub,
         picture_url=google_picture_url(claims.picture),
+        email_verified_at=now,
     )
     session.add(user)
     try:
@@ -156,6 +169,101 @@ async def sign_in_with_google(session: AsyncSession, claims: GoogleClaims) -> Au
         raise
     workspace, membership = await create_owner_workspace(session, user)
     return await _require_context(session, user, workspace, membership.role)
+
+
+async def verify_email(session: AsyncSession, user_id: uuid.UUID) -> None:
+    """Set ``email_verified_at`` when it is still null.
+
+    An unknown user is an invalid token. An account that is already
+    verified stays verified and is still a success.
+    """
+    user = await session.get(User, user_id)
+    if user is None:
+        raise InvalidAccountToken
+    if user.email_verified_at is None:
+        user.email_verified_at = datetime.now(timezone.utc)
+        await session.flush()
+
+
+async def user_by_email(session: AsyncSession, email: str) -> User | None:
+    """The account for this address, or None. The address is normalized."""
+    return await _user_by_email(session, normalize_email(email))
+
+
+async def reset_password(
+    session: AsyncSession,
+    user_id: uuid.UUID,
+    password: str,
+) -> AuthContext:
+    """Store a new password hash and revoke existing session cookies."""
+    _require_password(password)
+    user = await session.get(User, user_id, with_for_update=True)
+    if user is None:
+        raise InvalidAccountToken
+    user.password_hash = hash_password(password)
+    user.session_version = user.session_version + 1
+    await session.flush()
+    return await _existing_context(session, user)
+
+
+async def link_google(
+    session: AsyncSession,
+    user_id: uuid.UUID,
+    claims: GoogleClaims,
+) -> AuthContext:
+    """Attach a verified Google subject to the signed-in user.
+
+    The Google email must match this user. A different subject already
+    stored on this user, or this subject on another user, is a conflict.
+    The session version is not changed, so the current cookie stays valid.
+    The password hash is left as it is.
+    """
+    sub = (claims.sub or "").strip()
+    raw_email = (claims.email or "").strip()
+    if not sub or not raw_email:
+        raise GoogleSignInFailed
+    if claims.email_verified is not True:
+        raise GoogleEmailNotVerified
+
+    email = raw_email.lower()
+    user = await session.get(User, user_id, with_for_update=True)
+    if user is None:
+        raise InvalidCredentials
+    if user.email != email:
+        raise GoogleEmailMismatch
+    if user.google_sub is not None and user.google_sub != sub:
+        raise GoogleAccountConflict
+    other = await session.scalar(select(User).where(User.google_sub == sub))
+    if other is not None and other.id != user.id:
+        raise GoogleAccountConflict
+    if user.google_sub is None:
+        user.google_sub = sub
+    if user.email_verified_at is None:
+        user.email_verified_at = datetime.now(timezone.utc)
+    _remember_picture(user, claims)
+    try:
+        await session.flush()
+    except IntegrityError as exc:
+        if _constraint_name(exc) == "uq_users_google_sub":
+            raise GoogleAccountConflict from exc
+        raise
+    return await _existing_context(session, user)
+
+
+async def revoke_session(
+    session: AsyncSession,
+    user_id: uuid.UUID,
+    session_version: int,
+) -> None:
+    """Increment the session version when the cookie still matches.
+
+    A missing user or a version that is already newer is left unchanged.
+    """
+    user = await session.get(User, user_id, with_for_update=True)
+    if user is None or user.session_version != session_version:
+        return
+    user.session_version = user.session_version + 1
+    await session.flush()
 
 
 async def load_user_context(

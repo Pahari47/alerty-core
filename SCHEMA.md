@@ -83,6 +83,8 @@ erDiagram
         string password_hash "nullable"
         string google_sub UK "nullable"
         string picture_url "nullable"
+        timestamptz email_verified_at "nullable"
+        int session_version
         timestamptz created_at
         timestamptz updated_at
     }

@@ -32,6 +32,10 @@ os.environ["DODO_PRODUCT_PRO_MONTHLY"] = ""
 os.environ["DODO_PRODUCT_PRO_YEARLY"] = ""
 os.environ["DODO_PRODUCT_MAX_MONTHLY"] = ""
 os.environ["DODO_PRODUCT_MAX_YEARLY"] = ""
+# Mail stays off unless a test sets the process settings. Empty values keep
+# signup and password reset from opening a real SMTP connection.
+os.environ["SMTP_HOST"] = ""
+os.environ["SMTP_FROM"] = ""
 
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
@@ -44,6 +48,8 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from alertify.db.session import engine, session_factory
+from alertify.notifications.channels import _url as _channel_url
+from services.api.limits import open_limiters
 from services.api.main import app
 
 
@@ -77,6 +83,18 @@ async def clean_database(migrate_test_database: None) -> AsyncIterator[None]:
 def _clear_dependency_overrides() -> Iterator[None]:
     yield
     app.dependency_overrides.clear()
+
+
+@pytest.fixture(autouse=True)
+def _open_api_limits() -> None:
+    """Production budgets stay in the app. Tests use a bucket that does not trip."""
+    app.state.limiters = open_limiters()
+
+
+@pytest.fixture(autouse=True)
+def _public_channel_resolver(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Channel saves must not look up real DNS. A test can pass its own resolver."""
+    monkeypatch.setattr(_channel_url, "resolver", lambda _host: ["1.1.1.1"])
 
 
 @pytest.fixture

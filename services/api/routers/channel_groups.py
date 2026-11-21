@@ -23,7 +23,8 @@ from services.api.channel_group_schemas import (
     ChannelGroupUpdateRequest,
     to_channel_group_response,
 )
-from services.api.deps import get_session, get_workspace_context, require_write
+from services.api.deps import get_session
+from services.api.limits import limit_read, limit_write
 
 router = APIRouter(prefix="/v1/channel-groups", tags=["channel-groups"])
 
@@ -31,7 +32,7 @@ router = APIRouter(prefix="/v1/channel-groups", tags=["channel-groups"])
 @router.post("", status_code=201, response_model=ChannelGroupResponse)
 async def create_channel_group_route(
     body: ChannelGroupCreateRequest,
-    context: AuthContext = Depends(require_write),
+    context: AuthContext = Depends(limit_write),
     session: AsyncSession = Depends(get_session),
 ) -> ChannelGroupResponse:
     try:
@@ -50,7 +51,7 @@ async def create_channel_group_route(
 
 @router.get("", response_model=list[ChannelGroupResponse])
 async def list_channel_groups_route(
-    context: AuthContext = Depends(get_workspace_context),
+    context: AuthContext = Depends(limit_read),
     session: AsyncSession = Depends(get_session),
 ) -> list[ChannelGroupResponse]:
     groups = await list_channel_groups(session, context.workspace.id)
@@ -69,7 +70,7 @@ async def list_channel_groups_route(
 async def update_channel_group_route(
     group_id: UUID,
     body: ChannelGroupUpdateRequest,
-    context: AuthContext = Depends(require_write),
+    context: AuthContext = Depends(limit_write),
     session: AsyncSession = Depends(get_session),
 ) -> ChannelGroupResponse:
     try:
@@ -89,7 +90,7 @@ async def update_channel_group_route(
 @router.delete("/{group_id}", status_code=204)
 async def delete_channel_group_route(
     group_id: UUID,
-    context: AuthContext = Depends(require_write),
+    context: AuthContext = Depends(limit_write),
     session: AsyncSession = Depends(get_session),
 ) -> Response:
     try:

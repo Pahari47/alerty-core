@@ -10,9 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from alertify.auth.errors import InvalidToken
-from alertify.auth.service import AuthContext, load_user_context
-from alertify.auth.tokens import read_user_id
+from alertify.auth.service import AuthContext
 from alertify.config import settings
 from alertify.discord import (
     DiscordInstallNotFound,
@@ -28,14 +26,15 @@ from alertify.discord import (
 from alertify.discord.client import DiscordClient
 from alertify.discord.snowflake import is_snowflake
 from alertify.discord.state import read_discord_state
-from services.api.deps import get_discord_client, get_session, get_workspace_context, require_write
+from services.api.deps import get_discord_client, get_session, optional_cookie_context
+from services.api.limits import limit_discord_callback, limit_discord_connect, limit_read
 
 router = APIRouter(prefix="/v1/discord", tags=["discord"])
 
 
 @router.get("/connect")
 async def discord_connect(
-    context: AuthContext = Depends(require_write),
+    context: AuthContext = Depends(limit_discord_connect),
     client: DiscordClient = Depends(get_discord_client),
 ) -> dict[str, str]:
     try:
@@ -49,7 +48,7 @@ async def discord_connect(
     return {"url": url}
 
 
-@router.get("/callback")
+@router.get("/callback", dependencies=[Depends(limit_discord_callback)])
 async def discord_callback(
     request: Request,
     state: str | None = None,
@@ -85,7 +84,7 @@ async def discord_callback(
 
 @router.get("/guilds")
 async def discord_guilds(
-    context: AuthContext = Depends(get_workspace_context),
+    context: AuthContext = Depends(limit_read),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, list[dict[str, str]]]:
     rows = await list_installs(session, context.workspace.id)
@@ -95,7 +94,7 @@ async def discord_guilds(
 @router.get("/guilds/{guild_id}/channels")
 async def discord_guild_channels(
     guild_id: str,
-    context: AuthContext = Depends(get_workspace_context),
+    context: AuthContext = Depends(limit_read),
     session: AsyncSession = Depends(get_session),
     client: DiscordClient = Depends(get_discord_client),
 ) -> dict[str, list[dict[str, str]]]:
@@ -124,10 +123,4 @@ async def _browser_context(
     session_token: str | None,
 ) -> AuthContext | None:
     """The session cookie, or None. A missing or bad cookie is not a 401."""
-    if not session_token:
-        return None
-    try:
-        user_id = read_user_id(session_token, secret=settings.auth_secret)
-    except InvalidToken:
-        return None
-    return await load_user_context(session, user_id)
+    return await optional_cookie_context(session, session_token)
