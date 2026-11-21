@@ -18,7 +18,8 @@ from alertify.projects import (
     list_projects,
     rename_project,
 )
-from services.api.deps import get_session, get_workspace_context, require_write
+from services.api.deps import get_session
+from services.api.limits import limit_read, limit_write
 from services.api.project_schemas import (
     ProjectNameRequest,
     ProjectResponse,
@@ -33,7 +34,7 @@ _DOMAIN_ERRORS = (InvalidProject, ProjectNotEmpty, ProjectNotFound)
 @router.post("", status_code=201, response_model=ProjectResponse)
 async def create_project_route(
     body: ProjectNameRequest,
-    context: AuthContext = Depends(require_write),
+    context: AuthContext = Depends(limit_write),
     session: AsyncSession = Depends(get_session),
 ) -> ProjectResponse:
     try:
@@ -47,7 +48,7 @@ async def create_project_route(
 
 @router.get("", response_model=list[ProjectResponse])
 async def list_projects_route(
-    context: AuthContext = Depends(get_workspace_context),
+    context: AuthContext = Depends(limit_read),
     session: AsyncSession = Depends(get_session),
 ) -> list[ProjectResponse]:
     projects = await list_projects(session, context.workspace.id)
@@ -59,7 +60,7 @@ async def list_projects_route(
 async def rename_project_route(
     project_id: UUID,
     body: ProjectNameRequest,
-    context: AuthContext = Depends(require_write),
+    context: AuthContext = Depends(limit_write),
     session: AsyncSession = Depends(get_session),
 ) -> ProjectResponse:
     try:
@@ -79,7 +80,7 @@ async def rename_project_route(
 @router.delete("/{project_id}", status_code=204)
 async def delete_project_route(
     project_id: UUID,
-    context: AuthContext = Depends(require_write),
+    context: AuthContext = Depends(limit_write),
     session: AsyncSession = Depends(get_session),
 ) -> Response:
     try:

@@ -11,7 +11,7 @@ from alertify.billing import DodoClient, default_dodo_client
 from alertify.auth.errors import InvalidToken
 from alertify.auth.google import GoogleClaims, verify_google_id_token
 from alertify.auth.service import AuthContext, load_user_context
-from alertify.auth.tokens import read_user_id
+from alertify.auth.tokens import read_session
 from alertify.config import settings
 from alertify.db.models.enums import ApiKeyAccess
 from alertify.db.session import session_factory
@@ -109,17 +109,32 @@ def require_write(context: AuthContext = Depends(get_workspace_context)) -> Auth
     return context
 
 
+async def optional_cookie_context(
+    session: AsyncSession,
+    session_token: str | None,
+) -> AuthContext | None:
+    """The cookie's user, or None when it is missing, bad, or revoked.
+
+    ``ver`` must match ``users.session_version``. A token with no ``ver``
+    is version 0.
+    """
+    if not session_token:
+        return None
+    try:
+        user_id, version = read_session(session_token, secret=settings.auth_secret)
+    except InvalidToken:
+        return None
+    context = await load_user_context(session, user_id)
+    if context is None or context.user.session_version != version:
+        return None
+    return context
+
+
 async def _context_from_cookie(
     session: AsyncSession,
     session_token: str | None,
 ) -> AuthContext:
-    if not session_token:
-        raise HTTPException(status_code=401, detail="Not authenticated")
-    try:
-        user_id = read_user_id(session_token, secret=settings.auth_secret)
-    except InvalidToken as exc:
-        raise HTTPException(status_code=401, detail="Not authenticated") from exc
-    context = await load_user_context(session, user_id)
+    context = await optional_cookie_context(session, session_token)
     if context is None:
         raise HTTPException(status_code=401, detail="Not authenticated")
     return context

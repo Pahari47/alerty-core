@@ -46,6 +46,19 @@ class GoogleSignInRequest(BaseModel):
     credential: str = Field(min_length=1)
 
 
+class VerifyEmailRequest(BaseModel):
+    token: str = Field(min_length=1, max_length=4000)
+
+
+class ForgotRequest(BaseModel):
+    email: str = Field(max_length=320)
+
+
+class ResetPasswordRequest(BaseModel):
+    token: str = Field(min_length=1, max_length=4000)
+    password: str = Field(min_length=8, max_length=128)
+
+
 class UserResponse(BaseModel):
     id: uuid.UUID
     email: str

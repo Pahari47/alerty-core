@@ -31,3 +31,15 @@ class GoogleSignInFailed(AuthError):
 
 class GoogleAccountConflict(AuthError):
     """This email is already linked to a different Google subject."""
+
+
+class GooglePasswordRequired(AuthError):
+    """A verified password account cannot be taken over by Google sign-in."""
+
+
+class GoogleEmailMismatch(AuthError):
+    """The Google account email is not the signed-in user's email."""
+
+
+class InvalidAccountToken(AuthError):
+    """An email verification or password reset token is invalid or expired."""

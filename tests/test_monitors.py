@@ -1580,6 +1580,8 @@ async def test_keyword_fields_default_and_patch_only_what_was_sent(client: Async
 @pytest.fixture
 async def ingest() -> AsyncIterator[AsyncClient]:
     ingest_app.state.limiter = PingRateLimiter()
+    ingest_app.state.ip_limiter = PingRateLimiter(per_minute=1_000_000, burst=1_000_000)
+    ingest_app.state.process_limiter = PingRateLimiter(per_minute=1_000_000, burst=1_000_000)
     transport = ASGITransport(app=ingest_app)
     async with AsyncClient(transport=transport, base_url="http://ingest") as ingest_client:
         yield ingest_client

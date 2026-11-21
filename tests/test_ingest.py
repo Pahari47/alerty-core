@@ -33,6 +33,8 @@ _INTERVAL = {"type": "interval", "every": 30, "unit": "minutes"}
 @pytest.fixture(autouse=True)
 def _fresh_limiter() -> Iterator[None]:
     ingest_app.state.limiter = PingRateLimiter()
+    ingest_app.state.ip_limiter = PingRateLimiter(per_minute=1_000_000, burst=1_000_000)
+    ingest_app.state.process_limiter = PingRateLimiter(per_minute=1_000_000, burst=1_000_000)
     yield
 
 
@@ -280,6 +282,7 @@ async def test_third_immediate_success_is_rate_limited(ingest: AsyncClient) -> N
     assert third.status_code == 429
     assert third.text == "Too many pings\n"
     assert third.headers["content-type"].startswith("text/plain")
+    assert int(third.headers["retry-after"]) >= 1
     assert await _ping_count(monitor_id) == 2
 
 
@@ -1773,3 +1776,65 @@ async def test_root_paths_match_the_legacy_ping_prefix(
     assert kinds == ["success", "success", "start", "fail", "log", "fail", "success", "success"]
     assert await ingest.get("/health")
     assert (await ingest.get("/health")).text == "ok\n"
+
+
+async def test_process_cap_returns_429_before_a_database_session(
+    ingest: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ingest_app.state.process_limiter = PingRateLimiter(per_minute=2000, burst=0)
+
+    def fail_open(*args: object, **kwargs: object) -> None:
+        raise AssertionError("process cap opened a database session")
+
+    monkeypatch.setattr("services.ingest.main.session_factory", fail_open)
+    response = await ingest.post("/ping/not-looked-up")
+    assert response.status_code == 429
+    assert response.text == "Too many pings\n"
+    assert int(response.headers["retry-after"]) >= 1
+
+
+async def test_ip_cap_returns_429_before_a_database_session(
+    ingest: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ingest_app.state.ip_limiter = PingRateLimiter(per_minute=300, burst=0)
+
+    def fail_open(*args: object, **kwargs: object) -> None:
+        raise AssertionError("ip cap opened a database session")
+
+    monkeypatch.setattr("services.ingest.main.session_factory", fail_open)
+    response = await ingest.post(
+        "/ping/not-looked-up",
+        headers={"X-Real-IP": "203.0.113.8"},
+    )
+    assert response.status_code == 429
+    assert response.text == "Too many pings\n"
+    assert int(response.headers["retry-after"]) >= 1
+
+
+async def test_a_full_secret_map_refuses_a_new_token_and_serves_a_tracked_one(
+    ingest: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _monitor_id, token = await _new_monitor("full-map@example.com")
+    limiter = PingRateLimiter(max_keys=1, burst=5)
+    assert limiter.allow(token) is True
+    ingest_app.state.limiter = limiter
+    opened = {"count": 0}
+    real_factory = session_factory
+
+    def counting() -> object:
+        opened["count"] += 1
+        return real_factory()
+
+    monkeypatch.setattr("services.ingest.main.session_factory", counting)
+    refused = await ingest.post("/ping/brand-new-token-not-tracked-0123456789")
+    assert refused.status_code == 429
+    assert refused.text == "Too many pings\n"
+    assert int(refused.headers["retry-after"]) >= 1
+    assert opened["count"] == 0
+    served = await ingest.post(f"/ping/{token}")
+    assert served.status_code == 200
+    assert served.text == "ok\n"
+    assert opened["count"] == 1

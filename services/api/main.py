@@ -7,7 +7,10 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from alertify.config import settings
+from alertify.http import docs_kwargs
 from alertify.telegram import default_telegram_client, start_telegram_bot
+from services.api.access_log import install_access_log_filter
+from services.api.limits import production_limiters
 from services.api.routers import (
     api_keys,
     auth,
@@ -36,7 +39,10 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             await poller.stop()
 
 
-app = FastAPI(title=settings.app_name, lifespan=lifespan)
+install_access_log_filter()
+
+app = FastAPI(title=settings.app_name, lifespan=lifespan, **docs_kwargs(settings.environment))
+app.state.limiters = production_limiters()
 
 app.add_middleware(
     CORSMiddleware,

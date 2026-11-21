@@ -16,6 +16,7 @@ from fastapi.responses import PlainTextResponse
 from starlette.convertors import Convertor, register_url_convertor
 
 from alertify.config import settings
+from alertify.http import client_ip, docs_kwargs
 from alertify.db.models.enums import PingKind
 from alertify.db.session import session_factory
 from alertify.monitors.errors import InvalidMonitor, SlugConflict
@@ -62,11 +63,13 @@ class _ExitSegment(Convertor[str]):
 
 register_url_convertor("exit", _ExitSegment())
 
-app = FastAPI()
+app = FastAPI(**docs_kwargs(settings.environment))
 app.state.limiter = PingRateLimiter(
     per_minute=settings.ping_rate_limit_per_minute,
     burst=settings.ping_rate_limit_burst,
 )
+app.state.process_limiter = PingRateLimiter(per_minute=2000, burst=100)
+app.state.ip_limiter = PingRateLimiter(per_minute=300, burst=40)
 
 
 @app.get("/health")
@@ -120,8 +123,9 @@ async def slug_fail(key: str, slug: str, request: Request) -> PlainTextResponse:
 @app.post("/ping/{token}/")
 async def ping_empty(token: str, request: Request) -> PlainTextResponse:
     """An empty exit-code segment is rejected before rid and the token lookup."""
-    if not app.state.limiter.allow(token):
-        return PlainTextResponse("Too many pings\n", status_code=429)
+    limited = _limit_ping(request, token)
+    if limited is not None:
+        return limited
     return PlainTextResponse("Invalid exit code\n", status_code=400)
 
 
@@ -130,8 +134,9 @@ async def ping_empty(token: str, request: Request) -> PlainTextResponse:
 @app.post("/ping/{key}/{slug}/")
 async def slug_empty(key: str, slug: str, request: Request) -> PlainTextResponse:
     """An empty exit-code segment on a slug URL is rejected before lookup."""
-    if not app.state.limiter.allow(key):
-        return PlainTextResponse("Too many pings\n", status_code=429)
+    limited = _limit_ping(request, key)
+    if limited is not None:
+        return limited
     return PlainTextResponse("Invalid exit code\n", status_code=400)
 
 
@@ -140,8 +145,9 @@ async def slug_empty(key: str, slug: str, request: Request) -> PlainTextResponse
 @app.post("/ping/{key}/{slug}/{code:exit}")
 async def slug_exit(key: str, slug: str, code: str, request: Request) -> PlainTextResponse:
     """Record an exit-code ping for a slug. Rate limit, then the slug, then the code."""
-    if not app.state.limiter.allow(key):
-        return PlainTextResponse("Too many pings\n", status_code=429)
+    limited = _limit_ping(request, key)
+    if limited is not None:
+        return limited
     if not is_legal_slug(slug):
         return PlainTextResponse("Invalid exit code\n", status_code=400)
     try:
@@ -164,8 +170,9 @@ async def ping_exit(token: str, code: str, request: Request) -> PlainTextRespons
     that is a ping key is a slug success ping, even when the segment is a
     number. ``start``, ``fail``, and ``log`` are not this route.
     """
-    if not app.state.limiter.allow(token):
-        return PlainTextResponse("Too many pings\n", status_code=429)
+    limited = _limit_ping(request, token)
+    if limited is not None:
+        return limited
     try:
         exit_code = parse_exit_code(code)
     except InvalidExitCode:
@@ -191,8 +198,9 @@ async def _slug_entry(
     request: Request,
 ) -> PlainTextResponse:
     """Rate-limit, reject an illegal slug, then record. The key is the limit bucket."""
-    if not app.state.limiter.allow(key):
-        return PlainTextResponse("Too many pings\n", status_code=429)
+    limited = _limit_ping(request, key)
+    if limited is not None:
+        return limited
     if not is_legal_slug(slug):
         return PlainTextResponse("Invalid exit code\n", status_code=400)
     return await _slug_allowed(key, slug, kind, request)
@@ -261,9 +269,37 @@ def _wants_create(request: Request) -> bool:
 
 
 async def _record(token: str, kind: PingKind, request: Request) -> PlainTextResponse:
-    if not app.state.limiter.allow(token):
-        return PlainTextResponse("Too many pings\n", status_code=429)
+    limited = _limit_ping(request, token)
+    if limited is not None:
+        return limited
     return await _accept(token, kind, request)
+
+
+def _limit_ping(request: Request, secret: str) -> PlainTextResponse | None:
+    """Process, then client IP, then the ping secret. Health does not call this.
+
+    A denial is plain text and does not open a database session. The secret
+    bucket is still spent when a later check rejects ``rid`` or the exit code.
+    """
+    process = app.state.process_limiter
+    if not process.allow("ingest"):
+        return _too_many(process, "ingest")
+    addresses = app.state.ip_limiter
+    ip = client_ip(request)
+    if not addresses.allow(ip):
+        return _too_many(addresses, ip)
+    secrets = app.state.limiter
+    if not secrets.allow(secret):
+        return _too_many(secrets, secret)
+    return None
+
+
+def _too_many(limiter: PingRateLimiter, key: str) -> PlainTextResponse:
+    return PlainTextResponse(
+        "Too many pings\n",
+        status_code=429,
+        headers={"Retry-After": str(limiter.retry_after(key))},
+    )
 
 
 async def _accept(

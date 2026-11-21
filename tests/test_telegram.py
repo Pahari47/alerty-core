@@ -546,6 +546,15 @@ async def test_connect_adds_the_chat_to_one_project(
         other_project = await other.post("/v1/projects", json={"name": "Other"})
         assert other_project.status_code == 201
         other_id = other_project.json()["id"]
+    def _chat_token() -> str:
+        return sign_connect_token(
+            chat_id="-100123",
+            chat_type="supergroup",
+            chat_title="Ops alerts · Releases",
+            message_thread_id="15",
+            secret=settings.auth_secret,
+        )
+
     foreign = await client.post(
         "/v1/telegram/connect",
         json={"token": token, "project_id": other_id},
@@ -556,7 +565,7 @@ async def test_connect_adds_the_chat_to_one_project(
 
     blank = await client.post(
         "/v1/telegram/connect",
-        json={"token": token, "project_id": billing_id, "name": "   "},
+        json={"token": _chat_token(), "project_id": billing_id, "name": "   "},
     )
     assert blank.status_code == 400
     assert blank.json() == {"detail": "Name must be between 1 and 200 characters."}
@@ -565,7 +574,7 @@ async def test_connect_adds_the_chat_to_one_project(
     async with _changed_plan(allowed_channels=_WITHOUT_TELEGRAM):
         limited = await client.post(
             "/v1/telegram/connect",
-            json={"token": token, "project_id": billing_id, "name": "Billing chat"},
+            json={"token": _chat_token(), "project_id": billing_id, "name": "Billing chat"},
         )
     assert limited.status_code == 400
     assert limited.json() == {"detail": "Plan does not allow telegram channels."}
@@ -573,7 +582,7 @@ async def test_connect_adds_the_chat_to_one_project(
 
     created = await client.post(
         "/v1/telegram/connect",
-        json={"token": token, "project_id": billing_id, "name": "  Billing chat  "},
+        json={"token": _chat_token(), "project_id": billing_id, "name": "  Billing chat  "},
     )
     assert created.status_code == 201
     body = created.json()

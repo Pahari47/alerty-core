@@ -28,7 +28,8 @@ from alertify.telegram import (
     secret_matches,
 )
 from services.api.channel_schemas import ChannelResponse, to_channel_response
-from services.api.deps import get_session, get_telegram_client, get_workspace_context, require_write
+from services.api.deps import get_session, get_telegram_client
+from services.api.limits import limit_read, limit_telegram_connect, limit_telegram_webhook
 
 router = APIRouter(prefix="/v1/telegram", tags=["telegram"])
 
@@ -39,7 +40,7 @@ class TelegramConnectRequest(BaseModel):
     name: str | None = None
 
 
-@router.post("/webhook")
+@router.post("/webhook", dependencies=[Depends(limit_telegram_webhook)])
 async def telegram_webhook(
     request: Request,
     secret_token: str | None = Header(default=None, alias="X-Telegram-Bot-Api-Secret-Token"),
@@ -61,7 +62,7 @@ async def telegram_webhook(
 
 @router.get("/bot")
 async def telegram_bot(
-    _: AuthContext = Depends(get_workspace_context),
+    _: AuthContext = Depends(limit_read),
 ) -> dict[str, str]:
     try:
         username = bot_username()
@@ -73,10 +74,10 @@ async def telegram_bot(
 @router.get("/pending")
 async def telegram_pending(
     token: str,
-    _: AuthContext = Depends(get_workspace_context),
+    _: AuthContext = Depends(limit_read),
 ) -> dict[str, Any]:
     try:
-        claims = pending_chat(token)
+        claims = pending_chat(token, consume=False)
     except TelegramLinkExpired as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {
@@ -89,7 +90,7 @@ async def telegram_pending(
 @router.post("/connect", status_code=201, response_model=ChannelResponse)
 async def telegram_connect(
     body: TelegramConnectRequest,
-    context: AuthContext = Depends(require_write),
+    context: AuthContext = Depends(limit_telegram_connect),
     session: AsyncSession = Depends(get_session),
 ) -> ChannelResponse:
     try:

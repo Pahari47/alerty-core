@@ -19,6 +19,9 @@ _PURPOSE = "discord-oauth"
 _TTL_SECONDS = 10 * 60
 _MAX_TOKEN_LENGTH = 2000
 _URLSAFE = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+# Nonce -> expiry timestamp. A restart forgets the set, so a token can be
+# read again until its original expiry. The token itself is not stored.
+_used_nonces: dict[str, int] = {}
 
 
 @dataclass(frozen=True)
@@ -87,6 +90,8 @@ def _payload(body: bytes, now: datetime) -> DiscordOAuthState | None:
         return None
     if int(now.timestamp()) >= exp:
         return None
+    if not _accept_nonce(nonce, exp, now):
+        return None
     try:
         workspace_id = uuid.UUID(str(payload.get("workspace_id")))
         user_id = uuid.UUID(str(payload.get("user_id")))
@@ -97,6 +102,18 @@ def _payload(body: bytes, now: datetime) -> DiscordOAuthState | None:
         user_id=user_id,
         expires_at=datetime.fromtimestamp(exp, tz=timezone.utc),
     )
+
+
+def _accept_nonce(nonce: str, exp: int, now: datetime) -> bool:
+    """True the first time this nonce is accepted. Later reads are invalid."""
+    current = int(now.timestamp())
+    stale = [item for item, expires in _used_nonces.items() if current >= expires]
+    for item in stale:
+        del _used_nonces[item]
+    if nonce in _used_nonces:
+        return False
+    _used_nonces[nonce] = exp
+    return True
 
 
 def _secret_bytes(secret: str) -> bytes:

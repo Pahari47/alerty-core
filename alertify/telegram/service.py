@@ -34,9 +34,13 @@ def bot_username() -> str:
     return username
 
 
-def pending_chat(token: str) -> TelegramConnectToken:
-    """The chat named by a connect link. A bad or expired token raises."""
-    claims = read_connect_token(token, secret=settings.auth_secret)
+def pending_chat(token: str, *, consume: bool = True) -> TelegramConnectToken:
+    """The chat named by a connect link. A bad or expired token raises.
+
+    Connect consumes the nonce. A preview passes ``consume=False`` so the
+    same link can still be confirmed.
+    """
+    claims = read_connect_token(token, secret=settings.auth_secret, consume=consume)
     if claims is None:
         raise TelegramLinkExpired
     return claims

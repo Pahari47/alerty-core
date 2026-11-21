@@ -33,6 +33,8 @@ _FROZEN = datetime(2026, 4, 1, 12, 0, tzinfo=UTC)
 @pytest.fixture(autouse=True)
 def _fresh_limiter() -> Iterator[None]:
     ingest_app.state.limiter = PingRateLimiter()
+    ingest_app.state.ip_limiter = PingRateLimiter(per_minute=1_000_000, burst=1_000_000)
+    ingest_app.state.process_limiter = PingRateLimiter(per_minute=1_000_000, burst=1_000_000)
     yield
 
 

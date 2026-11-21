@@ -403,6 +403,8 @@ async def test_callback_denied_bad_state_and_slack_errors(
         assert missing.headers["location"].endswith("/channels?slack=error")
         assert "Not authenticated" not in missing.text
 
+        _url, query = await _connect(client)
+        state = query["state"][0]
         blank_code = await client.get("/v1/slack/callback", params={"state": state, "code": "   "})
         assert blank_code.headers["location"].endswith("/channels?slack=error")
         assert slack_api.forms == []
@@ -411,10 +413,14 @@ async def test_callback_denied_bad_state_and_slack_errors(
             200,
             _body(ok=False, url=_WEBHOOK),
         )
+        _url, query = await _connect(client)
+        state = query["state"][0]
         failed = await client.get("/v1/slack/callback", params={"state": state, "code": _CODE})
         assert failed.headers["location"].endswith("/channels?slack=error")
 
         slack_api.result = SlackHttpResult(200, _body(include_webhook=False))
+        _url, query = await _connect(client)
+        state = query["state"][0]
         missing_url = await client.get(
             "/v1/slack/callback",
             params={"state": state, "code": _CODE},
@@ -425,18 +431,26 @@ async def test_callback_denied_bad_state_and_slack_errors(
             200,
             _body(url="http://hooks.slack.com/services/T00/B00/plain"),
         )
+        _url, query = await _connect(client)
+        state = query["state"][0]
         insecure = await client.get("/v1/slack/callback", params={"state": state, "code": _CODE})
         assert insecure.headers["location"].endswith("/channels?slack=error")
 
         slack_api.result = SlackHttpResult(200, _body(team_id="T" + ("1" * 32)))
+        _url, query = await _connect(client)
+        state = query["state"][0]
         long_id = await client.get("/v1/slack/callback", params={"state": state, "code": _CODE})
         assert long_id.headers["location"].endswith("/channels?slack=error")
 
         slack_api.result = SlackHttpResult(200, _body(channel="##alerts"))
+        _url, query = await _connect(client)
+        state = query["state"][0]
         hashed = await client.get("/v1/slack/callback", params={"state": state, "code": _CODE})
         assert hashed.headers["location"].endswith("/channels?slack=error")
 
         slack_api.result = SlackHttpResult(200, _body(team_name="N" * 256))
+        _url, query = await _connect(client)
+        state = query["state"][0]
         long_name = await client.get("/v1/slack/callback", params={"state": state, "code": _CODE})
         assert long_name.headers["location"].endswith("/channels?slack=error")
 
@@ -508,7 +522,13 @@ async def test_callback_success_upserts_and_hides_secrets(
         200,
         _body(team_name="  Renamed team  ", channel="  #pages  ", url=_WEBHOOK_NEXT),
     )
-    again = await client.get("/v1/slack/callback", params={"state": state, "code": _CODE})
+    replay = await client.get("/v1/slack/callback", params={"state": state, "code": _CODE})
+    assert replay.headers["location"].endswith("/channels?slack=error")
+    _url, query = await _connect(client)
+    again = await client.get(
+        "/v1/slack/callback",
+        params={"state": query["state"][0], "code": _CODE},
+    )
     assert again.status_code == 302
     assert _query(again.headers["location"])["install"] == [str(install_id)]
     _assert_secrets_absent(again.headers["location"])
@@ -548,9 +568,10 @@ async def test_installs_list_orders_names_and_hides_the_webhook(
                 url=url,
             ),
         )
+        _url, fresh = await _connect(client)
         response = await client.get(
             "/v1/slack/callback",
-            params={"state": state, "code": _CODE},
+            params={"state": fresh["state"][0], "code": _CODE},
         )
         assert response.status_code == 302
 
@@ -610,7 +631,13 @@ async def test_channel_config_from_install_or_legacy_webhook(
             url=_WEBHOOK_NEXT,
         ),
     )
-    second = await client.get("/v1/slack/callback", params={"state": state, "code": _CODE})
+    replay = await client.get("/v1/slack/callback", params={"state": state, "code": _CODE})
+    assert replay.headers["location"].endswith("/channels?slack=error")
+    _url, query = await _connect(client)
+    second = await client.get(
+        "/v1/slack/callback",
+        params={"state": query["state"][0], "code": _CODE},
+    )
     second_id = _query(second.headers["location"])["install"][0]
     assert second_id != install_id
 

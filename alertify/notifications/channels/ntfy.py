@@ -4,6 +4,7 @@ import re
 from urllib.parse import urlsplit
 
 from alertify.db.models.delivery import Channel
+from alertify.notifications.channels._url import require_http_url
 from alertify.notifications.errors import DeliveryError
 from alertify.notifications.message import ChannelMessage
 from alertify.notifications.transport import Transport, raise_for_status
@@ -70,7 +71,7 @@ def _server_url(value: object) -> str:
         raise DeliveryError("Invalid channel config", retryable=False)
     if raw.endswith("/"):
         raw = raw[:-1]
-    return raw
+    return require_http_url(raw, https_only=False)
 
 
 def _topic(value: object) -> str:
