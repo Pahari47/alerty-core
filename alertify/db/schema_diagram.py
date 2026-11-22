@@ -46,6 +46,7 @@ _TABLE_ORDER = (
     "badges",
     "subscriptions",
     "billing_events",
+    "feedback",
 )
 
 

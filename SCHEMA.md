@@ -49,6 +49,8 @@ erDiagram
     monitors |o--o{ badges : monitor_id
     projects |o--o{ badges : project_id
     workspaces ||--o{ subscriptions : workspace_id
+    workspaces ||--o{ feedback : workspace_id
+    users ||--o{ feedback : user_id
 
     plans {
         uuid id PK
@@ -291,6 +293,14 @@ erDiagram
         uuid workspace_id "nullable"
         timestamptz created_at
     }
+    feedback {
+        uuid id PK
+        uuid workspace_id FK
+        uuid user_id FK
+        text message
+        timestamptz created_at
+        timestamptz updated_at
+    }
 ```
 
 ## Indexes
@@ -376,3 +386,7 @@ erDiagram
 | subscriptions | `uq_subscriptions_workspace_id` | workspace_id | unique |
 | billing_events | `pk_billing_events` | id | primary key |
 | billing_events | `uq_billing_events_webhook_id` | webhook_id | unique |
+| feedback | `pk_feedback` | id | primary key |
+| feedback | `ix_feedback_user_id` | user_id |  |
+| feedback | `ix_feedback_workspace_id` | workspace_id |  |
+| feedback | `ix_feedback_workspace_id_created_at` | workspace_id, created_at |  |

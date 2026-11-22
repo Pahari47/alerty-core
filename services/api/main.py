@@ -19,6 +19,7 @@ from services.api.routers import (
     channel_groups,
     channels,
     discord,
+    feedback,
     health,
     monitors,
     projects,
@@ -64,5 +65,6 @@ app.include_router(telegram.router)
 app.include_router(channel_groups.router)
 app.include_router(api_keys.router)
 app.include_router(workspace.router)
+app.include_router(feedback.router)
 app.include_router(billing.plans_router)
 app.include_router(billing.router)
