@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import logging
 import uuid
+from collections.abc import AsyncIterator
 from datetime import datetime, timezone
 
 import pytest
-from httpx import AsyncClient
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select
 
 from alertify.auth.service import signup
@@ -15,6 +16,8 @@ from alertify.config import settings
 from alertify.db.models.monitoring import Badge, Monitor, Project
 from alertify.db.session import session_factory
 from alertify.monitors import create_monitor
+from alertify.pings import PingRateLimiter
+from services.ingest.main import app as ingest_app
 from tests.conftest import _open_client
 
 UTC = timezone.utc
@@ -27,6 +30,7 @@ _KEYS = {
     "updated_at",
     "badge_token",
     "badge_url",
+    "monitors",
 }
 _INTERVAL = {"type": "interval", "every": 30, "unit": "minutes"}
 
@@ -83,6 +87,7 @@ async def test_create_list_rename_and_delete(client: AsyncClient) -> None:
         assert body["badge_url"] == _badge_url(body["badge_token"])
         assert "?" not in body["badge_url"]
         assert "ping_key" not in body
+        assert body["monitors"] == []
     assert bodies[0]["name"] == "Bravo"
     bravo_id, alpha_id, same_a, same_b = (body["id"] for body in bodies)
     default_id = next(row["id"] for row in (await client.get("/v1/projects")).json() if row["name"] == "Default")
@@ -270,6 +275,82 @@ async def test_ping_key_skips_existing_secrets(monkeypatch: pytest.MonkeyPatch) 
         assert workspace.ping_key not in {monitor.ping_token, badge.token}
         assert monitor.ping_token != fresh
         await session.commit()
+
+
+@pytest.fixture
+async def ingest() -> AsyncIterator[AsyncClient]:
+    ingest_app.state.limiter = PingRateLimiter()
+    ingest_app.state.ip_limiter = PingRateLimiter(per_minute=1_000_000, burst=1_000_000)
+    ingest_app.state.process_limiter = PingRateLimiter(per_minute=1_000_000, burst=1_000_000)
+    transport = ASGITransport(app=ingest_app)
+    async with AsyncClient(transport=transport, base_url="http://ingest") as ingest_client:
+        yield ingest_client
+
+
+async def test_project_monitors_follow_the_monitor_list(
+    client: AsyncClient,
+    ingest: AsyncClient,
+) -> None:
+    await _signup(client, email="project-monitors@example.com")
+    fresh = await client.post("/v1/projects", json={"name": "Fresh"})
+    ops = await client.post("/v1/projects", json={"name": "Ops"})
+    other = await client.post("/v1/projects", json={"name": "Other"})
+    assert [response.status_code for response in (fresh, ops, other)] == [201, 201, 201]
+    assert fresh.json()["monitors"] == []
+    ops_id = ops.json()["id"]
+    other_id = other.json()["id"]
+
+    bravo = await client.post("/v1/monitors", json=_monitor(name="Bravo", project_id=ops_id))
+    alpha = await client.post("/v1/monitors", json=_monitor(name="Alpha", project_id=ops_id))
+    same_a = await client.post("/v1/monitors", json=_monitor(name="Same", project_id=ops_id))
+    same_b = await client.post("/v1/monitors", json=_monitor(name="Same", project_id=ops_id))
+    elsewhere = await client.post(
+        "/v1/monitors",
+        json=_monitor(name="Elsewhere", project_id=other_id),
+    )
+    assert alpha.status_code == 201
+    assert bravo.status_code == 201
+    assert same_a.status_code == 201
+    assert same_b.status_code == 201
+    assert elsewhere.status_code == 201
+    token = alpha.json()["ping_token"]
+    started = await ingest.post(f"/ping/{token}/start")
+    assert started.status_code == 200
+
+    monitor_rows = {row["id"]: row for row in (await client.get("/v1/monitors")).json()}
+    projects = await client.get("/v1/projects")
+    assert projects.status_code == 200
+    by_id = {row["id"]: row for row in projects.json()}
+    ops_monitors = by_id[ops_id]["monitors"]
+    same_ids = sorted([same_a.json()["id"], same_b.json()["id"]])
+    assert [item["name"] for item in ops_monitors] == ["Alpha", "Bravo", "Same", "Same"]
+    assert [item["id"] for item in ops_monitors if item["name"] == "Same"] == same_ids
+    assert ops_monitors[0]["status"] == "new"
+    assert ops_monitors[0]["running"] is True
+    for item in ops_monitors:
+        assert set(item) == {"id", "name", "status", "running"}
+        assert item["status"] == monitor_rows[item["id"]]["status"]
+        assert item["running"] is monitor_rows[item["id"]]["running"]
+    assert by_id[other_id]["monitors"] == [
+        {
+            "id": elsewhere.json()["id"],
+            "name": "Elsewhere",
+            "status": monitor_rows[elsewhere.json()["id"]]["status"],
+            "running": monitor_rows[elsewhere.json()["id"]]["running"],
+        }
+    ]
+    assert by_id[fresh.json()["id"]]["monitors"] == []
+    assert token not in projects.text
+
+    renamed = await client.patch(f"/v1/projects/{ops_id}", json={"name": "  Ops West  "})
+    assert renamed.status_code == 200
+    assert renamed.json()["name"] == "Ops West"
+    assert renamed.json()["monitors"] == ops_monitors
+    assert renamed.json()["monitors"][0]["running"] is True
+    listed = await client.get("/v1/projects")
+    west = next(row for row in listed.json() if row["id"] == ops_id)
+    assert west["name"] == "Ops West"
+    assert west["monitors"] == ops_monitors
 
 
 async def test_projects_require_a_session() -> None:

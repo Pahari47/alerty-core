@@ -10,8 +10,10 @@ does not commit.
 
 import uuid
 from collections.abc import Sequence
+from dataclasses import dataclass
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import Text, and_, cast, column, func, or_, select, true, union, values
+from sqlalchemy.dialects.postgresql import UUID as PgUUID
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from alertify.db.models.delivery import Channel
@@ -25,6 +27,16 @@ from alertify.db.models.monitoring import (
 )
 from alertify.monitors.errors import InvalidMonitor
 from alertify.monitors.service import get_monitor
+
+
+@dataclass(frozen=True)
+class AlertChannel:
+    """One channel the monitors table shows. Config and secrets stay out."""
+
+    id: uuid.UUID
+    name: str
+    type: str
+    enabled: bool
 
 
 async def replace_monitor_channels(
@@ -134,6 +146,55 @@ async def channels_for_alert(
     return list(await session.scalars(statement))
 
 
+async def alert_channels_by_monitor(
+    session: AsyncSession,
+    workspace_id: uuid.UUID,
+    monitors: Sequence[Monitor],
+) -> dict[uuid.UUID, list[AlertChannel]]:
+    """Channels the monitors table shows, keyed by monitor id.
+
+    This is not the sender's enabled-only set from ``channels_for_alert``.
+    A monitor whose set was never replaced and that has no attached group
+    gets every enabled channel in the workspace that passes
+    ``_included_in_default_set``. Any other monitor gets each distinct
+    channel stored on it or currently in an attached group, including a
+    disabled channel and a telegram chat from another project. An empty
+    group adds nothing. Order is channel ``created_at``, then id. The list
+    is loaded together, not once per monitor. Config is not returned.
+    """
+    result: dict[uuid.UUID, list[AlertChannel]] = {monitor.id: [] for monitor in monitors}
+    owned = [monitor for monitor in monitors if monitor.workspace_id == workspace_id]
+    if not owned:
+        return result
+
+    owned_ids = [monitor.id for monitor in owned]
+    attached = set(
+        await session.scalars(
+            select(MonitorChannelGroup.monitor_id).where(
+                MonitorChannelGroup.workspace_id == workspace_id,
+                MonitorChannelGroup.monitor_id.in_(owned_ids),
+            )
+        )
+    )
+    default = [
+        monitor
+        for monitor in owned
+        if not monitor.channels_customized and monitor.id not in attached
+    ]
+    explicit = [
+        monitor for monitor in owned if monitor.channels_customized or monitor.id in attached
+    ]
+    if default:
+        rows = await session.execute(_default_alert_statement(workspace_id, default))
+        _append_alert_channels(result, rows)
+    if explicit:
+        rows = await session.execute(
+            _explicit_alert_statement(workspace_id, [monitor.id for monitor in explicit])
+        )
+        _append_alert_channels(result, rows)
+    return result
+
+
 async def list_monitor_channel_ids(
     session: AsyncSession,
     workspace_id: uuid.UUID,
@@ -197,17 +258,138 @@ def _included_in_default_set(monitor: Monitor):
     project, so a legacy telegram row stays in the default set. Other
     channel types are unchanged.
     """
-    project_text = func.nullif(
-        func.btrim(func.jsonb_extract_path_text(Channel.config, "project_id")),
-        "",
-    )
-    scoped = and_(
-        Channel.type == ChannelType.TELEGRAM.value,
-        project_text.is_not(None),
-    )
+    project_text = _telegram_project_text()
+    scoped = _scoped_telegram(project_text)
     if monitor.project_id is None:
         return ~scoped
     return or_(~scoped, project_text == str(monitor.project_id))
+
+
+def _included_for_project_column(project_id_column):
+    """Same rule as ``_included_in_default_set`` for a project id column.
+
+    A null project id keeps only channels that are not a scoped telegram
+    chat. A set project id also keeps a telegram chat stored for that project.
+    """
+    project_text = _telegram_project_text()
+    scoped = _scoped_telegram(project_text)
+    return or_(
+        ~scoped,
+        and_(
+            project_id_column.is_not(None),
+            project_text == cast(project_id_column, Text()),
+        ),
+    )
+
+
+def _telegram_project_text():
+    return func.nullif(
+        func.btrim(func.jsonb_extract_path_text(Channel.config, "project_id")),
+        "",
+    )
+
+
+def _scoped_telegram(project_text):
+    return and_(
+        Channel.type == ChannelType.TELEGRAM.value,
+        project_text.is_not(None),
+    )
+
+
+def _default_alert_statement(workspace_id: uuid.UUID, monitors: Sequence[Monitor]):
+    """Enabled default-set channels for every monitor, in one cross join."""
+    seen: set[uuid.UUID] = set()
+    pairs_data: list[tuple[uuid.UUID, uuid.UUID | None]] = []
+    for monitor in monitors:
+        if monitor.id in seen:
+            continue
+        seen.add(monitor.id)
+        pairs_data.append((monitor.id, monitor.project_id))
+    pairs = values(
+        column("monitor_id", PgUUID(as_uuid=True)),
+        column("project_id", PgUUID(as_uuid=True)),
+        name="default_monitor",
+    ).data(pairs_data)
+    return (
+        select(
+            pairs.c.monitor_id,
+            Channel.id,
+            Channel.name,
+            Channel.type,
+            Channel.enabled,
+        )
+        .select_from(Channel)
+        .join(pairs, true())
+        .where(
+            Channel.workspace_id == workspace_id,
+            Channel.enabled.is_(True),
+            _included_for_project_column(pairs.c.project_id),
+        )
+        .order_by(Channel.created_at, Channel.id)
+    )
+
+
+def _explicit_alert_statement(workspace_id: uuid.UUID, monitor_ids: list[uuid.UUID]):
+    """Stored channels and current group members, including disabled ones."""
+    stored = select(
+        MonitorChannel.monitor_id.label("monitor_id"),
+        MonitorChannel.channel_id.label("channel_id"),
+    ).where(
+        MonitorChannel.workspace_id == workspace_id,
+        MonitorChannel.monitor_id.in_(monitor_ids),
+    )
+    members = (
+        select(
+            MonitorChannelGroup.monitor_id.label("monitor_id"),
+            ChannelGroupChannel.channel_id.label("channel_id"),
+        )
+        .join(
+            ChannelGroup,
+            and_(
+                ChannelGroup.id == MonitorChannelGroup.group_id,
+                ChannelGroup.workspace_id == workspace_id,
+            ),
+        )
+        .join(
+            ChannelGroupChannel,
+            and_(
+                ChannelGroupChannel.group_id == MonitorChannelGroup.group_id,
+                ChannelGroupChannel.workspace_id == workspace_id,
+            ),
+        )
+        .where(
+            MonitorChannelGroup.workspace_id == workspace_id,
+            MonitorChannelGroup.monitor_id.in_(monitor_ids),
+        )
+    )
+    chosen = union(stored, members).subquery("chosen_channels")
+    return (
+        select(
+            chosen.c.monitor_id,
+            Channel.id,
+            Channel.name,
+            Channel.type,
+            Channel.enabled,
+        )
+        .join(Channel, Channel.id == chosen.c.channel_id)
+        .where(Channel.workspace_id == workspace_id)
+        .order_by(Channel.created_at, Channel.id)
+    )
+
+
+def _append_alert_channels(result: dict[uuid.UUID, list[AlertChannel]], rows) -> None:
+    for monitor_id, channel_id, name, channel_type, enabled in rows:
+        bucket = result.get(monitor_id)
+        if bucket is None:
+            continue
+        bucket.append(
+            AlertChannel(
+                id=channel_id,
+                name=name,
+                type=channel_type,
+                enabled=enabled,
+            )
+        )
 
 
 def _require_channel_ids(channel_ids: object) -> list[uuid.UUID]:

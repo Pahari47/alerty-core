@@ -6,17 +6,18 @@ import uuid
 from datetime import datetime, timezone
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 
 from alertify.auth.service import signup
 from alertify.channel_groups import create_channel_group
 from alertify.channels import create_channel, delete_channel
 from alertify.db.models.delivery import Channel, Event
 from alertify.db.models.monitoring import Monitor, MonitorChannel
-from alertify.db.session import session_factory
+from alertify.db.session import engine, session_factory
 from alertify.monitors import (
     InvalidMonitor,
     MonitorNotFound,
+    alert_channels_by_monitor,
     channel_ids_by_monitor,
     channels_for_alert,
     create_monitor,
@@ -444,6 +445,110 @@ async def test_default_set_skips_another_projects_telegram() -> None:
     empty = await _project_monitor(workspace_id, billing_id, "Empty set")
     await _replace(workspace_id, empty, [])
     assert await _alert_ids(workspace_id, empty) == set()
+
+
+async def test_alert_channels_load_for_the_whole_list() -> None:
+    async with session_factory() as session:
+        created = await signup(session, "Ada", "alert-batch@example.com", _PASSWORD)
+        billing = await create_project(session, created.workspace.id, "Billing")
+        ops = await create_project(session, created.workspace.id, "Ops")
+        await session.commit()
+        workspace_id = created.workspace.id
+        billing_id = billing.id
+        ops_id = ops.id
+
+    ops_monitor = await _project_monitor(workspace_id, ops_id, "Ops job")
+    billing_monitor = await _project_monitor(workspace_id, billing_id, "Billing job")
+    loose = await _project_monitor(workspace_id, None, "Loose job")
+    custom = await _project_monitor(workspace_id, billing_id, "Custom job")
+    grouped = await _project_monitor(workspace_id, ops_id, "Grouped job")
+    mail = await _stored_channel(
+        workspace_id,
+        name="Mail",
+        channel_type="email",
+        config={"to": "ada@example.com", "project_id": str(billing_id)},
+    )
+    quiet = await _stored_channel(
+        workspace_id,
+        name="Quiet",
+        enabled=False,
+        config={"chat_id": "1", "project_id": str(billing_id)},
+    )
+    legacy = await _stored_channel(
+        workspace_id,
+        name="Legacy",
+        config={"bot_token": "123:legacy", "chat_id": "42"},
+    )
+    ops_chat = await _stored_channel(
+        workspace_id,
+        name="Ops chat",
+        config={"chat_id": "2", "project_id": str(ops_id)},
+    )
+    billing_chat = await _stored_channel(
+        workspace_id,
+        name="Billing chat",
+        config={"chat_id": "3", "project_id": str(billing_id)},
+    )
+    created_at = {
+        mail: datetime(2026, 1, 1, tzinfo=UTC),
+        quiet: datetime(2026, 1, 2, tzinfo=UTC),
+        legacy: datetime(2026, 1, 3, tzinfo=UTC),
+        ops_chat: datetime(2026, 1, 4, tzinfo=UTC),
+        billing_chat: datetime(2026, 1, 5, tzinfo=UTC),
+    }
+    async with session_factory() as session:
+        for channel_id, when in created_at.items():
+            channel = await session.get(Channel, channel_id)
+            assert channel is not None
+            channel.created_at = when
+        await session.commit()
+    await _replace(workspace_id, custom, [quiet, ops_chat])
+    async with session_factory() as session:
+        group = await create_channel_group(
+            session,
+            workspace_id,
+            name="Cross project",
+            channel_ids=[quiet, billing_chat],
+        )
+        await replace_monitor_groups(session, workspace_id, grouped, [group.id])
+        await session.commit()
+
+    async with session_factory() as session:
+        monitors = [
+            await session.get(Monitor, monitor_id)
+            for monitor_id in (ops_monitor, billing_monitor, loose, custom, grouped)
+        ]
+        assert all(monitor is not None for monitor in monitors)
+        statements: list[str] = []
+
+        def _capture(*args: object) -> None:
+            statement = args[2]
+            assert isinstance(statement, str)
+            statements.append(statement)
+
+        event.listen(engine.sync_engine, "before_cursor_execute", _capture)
+        try:
+            found = await alert_channels_by_monitor(session, workspace_id, monitors)
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", _capture)
+        sender = {channel.id for channel in await channels_for_alert(session, workspace_id, ops_monitor)}
+
+    assert len(statements) == 3
+    assert all("workspace_id" in statement.lower() for statement in statements)
+
+    def _ids(monitor_id: uuid.UUID) -> list[uuid.UUID]:
+        return [channel.id for channel in found[monitor_id]]
+
+    assert _ids(ops_monitor) == [mail, legacy, ops_chat]
+    assert _ids(billing_monitor) == [mail, legacy, billing_chat]
+    assert _ids(loose) == [mail, legacy]
+    assert _ids(custom) == [quiet, ops_chat]
+    assert found[custom][0].enabled is False
+    assert found[custom][0].type == "telegram"
+    assert found[custom][0].name == "Quiet"
+    assert _ids(grouped) == [quiet, billing_chat]
+    assert sender == {mail, legacy, ops_chat}
+    assert quiet not in sender
 
 
 async def _project_monitor(

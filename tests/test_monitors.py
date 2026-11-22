@@ -40,6 +40,7 @@ _RESPONSE_KEYS = {
     "status",
     "running",
     "project_id",
+    "project_name",
     "tags",
     "grace_period_seconds",
     "schedule",
@@ -54,6 +55,7 @@ _RESPONSE_KEYS = {
     "channels_customized",
     "channel_ids",
     "group_ids",
+    "alert_channels",
     "only_post",
     "description",
     "keyword_filtering",
@@ -206,6 +208,14 @@ def _badge_url(token: str) -> str:
 def _assert_monitor_body(body: dict[str, object]) -> None:
     assert set(body) == _RESPONSE_KEYS
     assert isinstance(body["running"], bool)
+    assert body["project_name"] is None or isinstance(body["project_name"], str)
+    if body["project_id"] is None:
+        assert body["project_name"] is None
+    alert_channels = body["alert_channels"]
+    assert isinstance(alert_channels, list)
+    for channel in alert_channels:
+        assert set(channel) == {"id", "name", "type", "enabled"}
+        assert isinstance(channel["enabled"], bool)
     assert isinstance(body["only_post"], bool)
     assert body["description"] is None or isinstance(body["description"], str)
     assert isinstance(body["keyword_filtering"], bool)
@@ -269,6 +279,10 @@ async def test_create_interval_monitor(client: AsyncClient) -> None:
     assert left["last_ping_at"] is None
     assert left["project_id"] == right["project_id"]
     assert isinstance(left["project_id"], str)
+    assert left["project_name"] == "Default"
+    assert right["project_name"] == "Default"
+    assert left["alert_channels"] == []
+    assert right["alert_channels"] == []
     assert left["tags"] == ["prod", "nightly-job"]
     assert left["grace_period_seconds"] == 300
     assert left["schedule"] == {"type": "interval", "every": 30, "unit": "minutes"}
@@ -2075,3 +2089,231 @@ async def test_test_ping_read_only_key_stores_nothing(client: AsyncClient) -> No
     assert still.json()["status"] == "new"
     assert still.json()["last_ping_at"] is None
     assert still.json()["ping_url"] == created.json()["ping_url"]
+
+
+def _alert_channel(
+    channel_id: str,
+    name: str,
+    channel_type: str,
+    *,
+    enabled: bool,
+) -> dict[str, object]:
+    return {
+        "id": channel_id,
+        "name": name,
+        "type": channel_type,
+        "enabled": enabled,
+    }
+
+
+async def _workspace_of(monitor_id: str) -> uuid.UUID:
+    async with session_factory() as session:
+        monitor = await session.get(Monitor, uuid.UUID(monitor_id))
+        assert monitor is not None
+        return monitor.workspace_id
+
+
+async def _clear_project(monitor_id: str) -> None:
+    async with session_factory() as session:
+        monitor = await session.get(Monitor, uuid.UUID(monitor_id))
+        assert monitor is not None
+        monitor.project_id = None
+        await session.commit()
+
+
+async def _insert_channel(
+    workspace_id: uuid.UUID,
+    *,
+    name: str,
+    channel_type: str,
+    config: dict[str, str],
+    enabled: bool,
+    created_at: datetime,
+) -> str:
+    async with session_factory() as session:
+        channel = Channel(
+            workspace_id=workspace_id,
+            name=name,
+            type=channel_type,
+            config=config,
+            enabled=enabled,
+        )
+        session.add(channel)
+        await session.flush()
+        channel_id = channel.id
+        await session.commit()
+    await _set_channel_created_at(channel_id, created_at)
+    return str(channel_id)
+
+
+async def test_list_adds_project_name_and_the_table_channel_set(client: AsyncClient) -> None:
+    await _signup(client, email="monitor-table@example.com")
+    ops = await client.post("/v1/projects", json={"name": "Ops"})
+    billing = await client.post("/v1/projects", json={"name": "Billing"})
+    assert ops.status_code == 201
+    assert billing.status_code == 201
+    ops_id = ops.json()["id"]
+    billing_id = billing.json()["id"]
+
+    created = {
+        name: await client.post(
+            "/v1/monitors",
+            json=_body(name=name, project_id=ops_id if name != "Billing job" else billing_id),
+        )
+        for name in ("Ops job", "Billing job", "Grouped job", "Empty group", "Loose job")
+    }
+    assert [response.status_code for response in created.values()] == [201, 201, 201, 201, 201]
+    ids = {name: response.json()["id"] for name, response in created.items()}
+    await _clear_project(ids["Loose job"])
+    workspace_id = await _workspace_of(ids["Ops job"])
+
+    mail = await _insert_channel(
+        workspace_id,
+        name="Mail",
+        channel_type="email",
+        config={"to": "ada@example.com", "project_id": billing_id},
+        enabled=True,
+        created_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    quiet = await _insert_channel(
+        workspace_id,
+        name="Quiet",
+        channel_type="slack",
+        config=_SLACK,
+        enabled=False,
+        created_at=datetime(2026, 1, 2, tzinfo=UTC),
+    )
+    legacy_token = "123456:legacy-secret-token"
+    legacy = await _insert_channel(
+        workspace_id,
+        name="Legacy",
+        channel_type="telegram",
+        config={"bot_token": legacy_token, "chat_id": "42"},
+        enabled=True,
+        created_at=datetime(2026, 1, 3, tzinfo=UTC),
+    )
+    blank = await _insert_channel(
+        workspace_id,
+        name="Blank",
+        channel_type="telegram",
+        config={"chat_id": "43", "project_id": "   "},
+        enabled=True,
+        created_at=datetime(2026, 1, 4, tzinfo=UTC),
+    )
+    billing_chat = await _insert_channel(
+        workspace_id,
+        name="Billing chat",
+        channel_type="telegram",
+        config={"chat_id": "44", "project_id": billing_id},
+        enabled=True,
+        created_at=datetime(2026, 1, 5, tzinfo=UTC),
+    )
+    ops_chat = await _insert_channel(
+        workspace_id,
+        name="Ops chat",
+        channel_type="telegram",
+        config={"chat_id": "45", "project_id": ops_id},
+        enabled=True,
+        created_at=datetime(2026, 1, 6, tzinfo=UTC),
+    )
+    async with _open_client() as other:
+        await _signup(other, name="Bea", email="monitor-table-bea@example.com")
+        foreign = await other.post("/v1/channels", json=_channel_body("Foreign", _WEBHOOK, channel_type="webhook"))
+        assert foreign.status_code == 201
+        foreign_id = foreign.json()["id"]
+
+    shared = [
+        _alert_channel(mail, "Mail", "email", enabled=True),
+        _alert_channel(legacy, "Legacy", "telegram", enabled=True),
+        _alert_channel(blank, "Blank", "telegram", enabled=True),
+    ]
+    ops_default = [*shared, _alert_channel(ops_chat, "Ops chat", "telegram", enabled=True)]
+    billing_default = [*shared, _alert_channel(billing_chat, "Billing chat", "telegram", enabled=True)]
+    quiet_row = _alert_channel(quiet, "Quiet", "slack", enabled=False)
+    ops_chat_row = _alert_channel(ops_chat, "Ops chat", "telegram", enabled=True)
+    billing_row = _alert_channel(billing_chat, "Billing chat", "telegram", enabled=True)
+
+    listed = await client.get("/v1/monitors")
+    assert listed.status_code == 200
+    by_name = {row["name"]: row for row in listed.json()}
+    assert by_name["Ops job"]["project_id"] == ops_id
+    assert by_name["Ops job"]["project_name"] == "Ops"
+    assert by_name["Ops job"]["alert_channels"] == ops_default
+    assert by_name["Billing job"]["project_name"] == "Billing"
+    assert by_name["Billing job"]["alert_channels"] == billing_default
+    assert by_name["Grouped job"]["alert_channels"] == ops_default
+    assert by_name["Empty group"]["alert_channels"] == ops_default
+    assert by_name["Loose job"]["project_id"] is None
+    assert by_name["Loose job"]["project_name"] is None
+    assert by_name["Loose job"]["alert_channels"] == shared
+    dumped = json.dumps([row["alert_channels"] for row in listed.json()])
+    assert legacy_token not in dumped
+    assert _SLACK["webhook_url"] not in dumped
+    assert "ada@example.com" not in dumped
+    assert "config" not in dumped
+    assert foreign_id not in dumped
+    one = await client.get(f"/v1/monitors/{ids['Ops job']}")
+    assert one.status_code == 200
+    assert one.json()["project_name"] == "Ops"
+    assert one.json()["alert_channels"] == ops_default
+
+    replaced = await client.put(
+        f"/v1/monitors/{ids['Billing job']}/channels",
+        json={"channel_ids": [ops_chat, quiet]},
+    )
+    assert replaced.status_code == 200
+    assert replaced.json()["channels_customized"] is True
+    assert replaced.json()["alert_channels"] == [quiet_row, ops_chat_row]
+
+    holder = await client.post(
+        "/v1/channel-groups",
+        json={"name": "holder", "channel_ids": [mail]},
+    )
+    assert holder.status_code == 201
+    holder_id = holder.json()["id"]
+    emptied = await client.patch(f"/v1/channel-groups/{holder_id}", json={"channel_ids": []})
+    assert emptied.status_code == 200
+    assert emptied.json()["channel_ids"] == []
+    bundle = await client.post(
+        "/v1/channel-groups",
+        json={"name": "bundle", "channel_ids": [quiet, billing_chat]},
+    )
+    assert bundle.status_code == 201
+    stored = await client.put(
+        f"/v1/monitors/{ids['Grouped job']}/channels",
+        json={"channel_ids": [quiet]},
+    )
+    assert stored.status_code == 200
+    attached = await client.put(
+        f"/v1/monitors/{ids['Grouped job']}/groups",
+        json={"group_ids": [bundle.json()["id"], holder_id]},
+    )
+    assert attached.status_code == 200
+    assert attached.json()["alert_channels"] == [quiet_row, billing_row]
+    empty = await client.put(
+        f"/v1/monitors/{ids['Empty group']}/groups",
+        json={"group_ids": [holder_id]},
+    )
+    assert empty.status_code == 200
+    assert empty.json()["channels_customized"] is True
+    assert empty.json()["channel_ids"] == []
+    assert empty.json()["alert_channels"] == []
+
+    renamed = await client.patch(f"/v1/projects/{ops_id}", json={"name": "Ops West"})
+    assert renamed.status_code == 200
+    again = await client.get("/v1/monitors")
+    assert again.status_code == 200
+    after = {row["name"]: row for row in again.json()}
+    assert after["Ops job"]["project_name"] == "Ops West"
+    assert after["Ops job"]["alert_channels"] == ops_default
+    assert after["Billing job"]["project_name"] == "Billing"
+    assert after["Billing job"]["alert_channels"] == [quiet_row, ops_chat_row]
+    assert after["Grouped job"]["project_name"] == "Ops West"
+    assert after["Grouped job"]["alert_channels"] == [quiet_row, billing_row]
+    assert after["Empty group"]["project_name"] == "Ops West"
+    assert after["Empty group"]["alert_channels"] == []
+    assert after["Loose job"]["project_name"] is None
+    assert after["Loose job"]["alert_channels"] == shared
+    fetched = await client.get(f"/v1/monitors/{ids['Grouped job']}")
+    assert fetched.json()["project_name"] == after["Grouped job"]["project_name"]
+    assert fetched.json()["alert_channels"] == after["Grouped job"]["alert_channels"]
