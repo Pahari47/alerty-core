@@ -3,6 +3,7 @@
 from alertify.db.models.billing import BillingEvent, Subscription
 from alertify.db.models.delivery import Channel, Event, Notification, NotificationAttempt
 from alertify.db.models.discord import DiscordInstall
+from alertify.db.models.feedback import Feedback
 from alertify.db.models.slack import SlackInstall
 from alertify.db.models.plan import Plan
 from alertify.db.models.enums import (
@@ -50,6 +51,7 @@ __all__ = [
     "DiscordInstall",
     "Event",
     "EventType",
+    "Feedback",
     "Incident",
     "KeywordNoMatch",
     "MemberRole",

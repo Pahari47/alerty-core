@@ -55,6 +55,8 @@ class ApiLimiters:
     telegram_connect_user: PingRateLimiter
     slack_callback_ip: PingRateLimiter
     discord_callback_ip: PingRateLimiter
+    feedback_user: PingRateLimiter
+    feedback_ip: PingRateLimiter
 
 
 def _per_minute(count: int, burst: int | None = None) -> PingRateLimiter:
@@ -97,6 +99,8 @@ def production_limiters() -> ApiLimiters:
         telegram_connect_user=_per_minute(20),
         slack_callback_ip=_per_minute(30),
         discord_callback_ip=_per_minute(30),
+        feedback_user=_per_hour(5),
+        feedback_ip=_per_hour(20),
     )
 
 
@@ -185,6 +189,25 @@ def limit_badge(request: Request, token: str) -> None:
             (limiters.badge_ip, client_ip(request)),
         ]
     )
+
+
+def limit_feedback(
+    request: Request,
+    context: AuthContext = Depends(require_write),
+) -> AuthContext:
+    """Five per hour for this user, and twenty per hour for this address.
+
+    Both buckets are checked before the route inserts. A denial spends no
+    write-bucket token. The first denial sets Retry-After.
+    """
+    limiters = _limiters(request)
+    _enforce(
+        [
+            (limiters.feedback_user, str(context.user.id)),
+            (limiters.feedback_ip, client_ip(request)),
+        ]
+    )
+    return context
 
 
 limit_google = _ip_limit("google_ip")
