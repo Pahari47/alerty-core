@@ -306,6 +306,18 @@ async def test_health_returns_ok_without_a_token(
     assert response.headers["content-type"].startswith("text/plain")
 
 
+async def test_robots_txt_disallows_crawlers_and_inserts_no_ping(
+    ingest: AsyncClient,
+) -> None:
+    response = await ingest.get("/robots.txt")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/plain")
+    assert response.text == "User-agent: *\nDisallow: /\n"
+    async with session_factory() as session:
+        count = await session.scalar(select(func.count()).select_from(Ping))
+        assert count == 0
+
+
 async def test_valid_token_succeeds_without_a_session_cookie(ingest: AsyncClient) -> None:
     monitor_id, token = await _new_monitor("nocookie@example.com")
     assert "alertify_session" not in ingest.cookies

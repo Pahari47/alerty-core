@@ -77,6 +77,12 @@ async def health() -> PlainTextResponse:
     return PlainTextResponse("ok\n")
 
 
+@app.get("/robots.txt")
+async def robots() -> PlainTextResponse:
+    """Crawlers must not follow ping URLs. This path is not a token."""
+    return PlainTextResponse("User-agent: *\nDisallow: /\n")
+
+
 @app.post("/ping/{token}/log")
 async def ping_log(token: str, request: Request) -> PlainTextResponse:
     return await _record(token, PingKind.LOG, request)
@@ -391,7 +397,7 @@ async def _read_body(request: Request) -> str | None:
 
 # Root aliases for ping.alerty.in. /ping/... stays registered above so a
 # legacy path is not read as a slug whose key is the word "ping". /health
-# is registered first and is not a ping.
+# and /robots.txt are registered first and are not pings.
 @app.post("/{token}/log")
 async def root_log(token: str, request: Request) -> PlainTextResponse:
     return await ping_log(token, request)
