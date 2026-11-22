@@ -586,17 +586,26 @@ async def test_fail_body_is_stored_and_sent_without_being_logged(
     assert len(capture.emails) == 1
     mail = capture.emails[0]["body"]
     assert isinstance(mail, str)
-    assert mail.startswith("Nightly backup is down. ")
-    assert mail.endswith("\n\ndisk full")
-    assert "UTC" in mail.split("\n", 1)[0]
+    assert mail.startswith("Down: Nightly backup\nTime: ")
+    assert "Last ping:\ndisk full" in mail
+    assert "UTC" in mail
     assert token not in mail
-    assert capture.emails[0]["subject"] == "Nightly backup is down."
+    assert capture.emails[0]["subject"] == "Down: Nightly backup"
+    assert "disk full" in str(capture.emails[0]["html"])
+    assert token not in str(capture.emails[0]["html"])
 
     slack = next(item for item in capture.requests if item["url"] == _SLACK_URL)
     telegram = next(item for item in capture.requests if "api.telegram.org" in item["url"])
     hook = next(item for item in capture.requests if item["url"] == _WEBHOOK_URL)
-    assert slack["json"]["text"] == mail
-    assert telegram["json"]["text"] == mail
+    assert slack["json"]["text"] == "Down: Nightly backup"
+    sections = [
+        block["text"]["text"]
+        for block in slack["json"]["attachments"][0]["blocks"]
+        if block["type"] == "section" and "text" in block
+    ]
+    assert sections == ["disk full"]
+    assert telegram["json"]["parse_mode"] == "HTML"
+    assert "disk full" in telegram["json"]["text"]
     assert token not in slack["json"]["text"]
     assert token not in telegram["json"]["text"]
     assert hook["json"]["body"] == "disk full"

@@ -92,8 +92,8 @@ async def test_run_pass_keeps_a_failed_send_pending_then_delivers() -> None:
         nonlocal calls
         calls += 1
         assert message.monitor_name == "Nightly backup"
-        assert message.text.startswith("Nightly backup is down.")
-        assert message.text.endswith("UTC")
+        assert message.text.startswith("Down: Nightly backup\nTime: ")
+        assert "UTC" in message.text
         assert "hooks.slack.com" not in message.text
         if calls == 1:
             raise DeliveryError("Connection failed", retryable=True)

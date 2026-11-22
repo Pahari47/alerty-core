@@ -242,11 +242,11 @@ async def test_ntfy_down_alert_includes_the_name_runbook_and_body() -> None:
         {
             "method": "POST",
             "url": _POST_URL,
-            "json": {"title": down.subject, "message": down.text},
+            "json": {"title": down.subject, "message": down.text, "priority": 5},
             "headers": {},
         }
     ]
-    assert down.subject == "Nightly backup is down."
+    assert down.subject == "Down: Nightly backup"
     posted = transport.requests[0]["json"]["message"]
     assert "Nightly backup" in posted
     assert f"Runbook: {_RUNBOOK}" in posted
@@ -255,7 +255,7 @@ async def test_ntfy_down_alert_includes_the_name_runbook_and_body() -> None:
 
 async def test_ntfy_cuts_a_message_over_4096_bytes_on_a_code_point() -> None:
     line = _message().text
-    glue = f"{line}\n\n"
+    glue = f"{line}\n\nLast ping:\n"
     emoji = "😀"
     assert len(emoji.encode("utf-8")) == 4
     pad = 4094 - len(glue.encode("utf-8"))
@@ -272,8 +272,7 @@ async def test_ntfy_cuts_a_message_over_4096_bytes_on_a_code_point() -> None:
     posted_bytes = posted.encode("utf-8")
     assert len(posted_bytes) <= 4096
     assert len(posted_bytes) == 4094
-    assert posted.startswith(long.sentence)
-    assert posted.startswith("Nightly backup is down.")
+    assert posted.startswith("Down: Nightly backup")
     assert raw.startswith(posted_bytes)
     assert not posted.endswith("...")
     assert transport.requests[0]["json"]["title"] == long.subject

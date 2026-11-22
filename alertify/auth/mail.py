@@ -9,6 +9,7 @@ from urllib.parse import quote
 
 from alertify.auth.tokens import issue_email_verify_token, issue_password_reset_token
 from alertify.config import settings
+from alertify.notifications.mail_html import render_link_html
 from alertify.notifications.transport import default_transport
 
 
@@ -27,13 +28,17 @@ async def send_verification_email(*, user_id: uuid.UUID, recipient: str) -> None
         return
     token = issue_email_verify_token(user_id=user_id, secret=settings.auth_secret)
     link = _link("verify", token)
+    sentence = "Verify your email address by opening this link. It stays valid for 24 hours."
     await _send(
         recipient=recipient,
         subject="Verify your Alerty email",
-        body=(
-            "Verify your email address by opening this link. "
-            "It stays valid for 24 hours.\n\n"
-            f"{link}\n"
+        body=f"{sentence}\n\n{link}\n",
+        html=render_link_html(
+            heading="Verify your Alerty email",
+            sentence=sentence,
+            button="Verify email",
+            link=link,
+            preheader="This link is valid for 24 hours.",
         ),
     )
 
@@ -44,13 +49,17 @@ async def send_password_reset_email(*, user_id: uuid.UUID, recipient: str) -> No
         return
     token = issue_password_reset_token(user_id=user_id, secret=settings.auth_secret)
     link = _link("reset", token)
+    sentence = "Choose a new password by opening this link. It stays valid for 1 hour."
     await _send(
         recipient=recipient,
         subject="Reset your Alerty password",
-        body=(
-            "Choose a new password by opening this link. "
-            "It stays valid for 1 hour.\n\n"
-            f"{link}\n"
+        body=f"{sentence}\n\n{link}\n",
+        html=render_link_html(
+            heading="Reset your Alerty password",
+            sentence=sentence,
+            button="Choose a new password",
+            link=link,
+            preheader="This link is valid for 1 hour.",
         ),
     )
 
@@ -60,7 +69,7 @@ def _link(path: str, token: str) -> str:
     return f"{origin}/{path}?token={quote(token, safe='')}"
 
 
-async def _send(*, recipient: str, subject: str, body: str) -> None:
+async def _send(*, recipient: str, subject: str, body: str, html: str) -> None:
     await default_transport.send_mail(
         host=settings.smtp_host,
         port=settings.smtp_port,
@@ -70,5 +79,6 @@ async def _send(*, recipient: str, subject: str, body: str) -> None:
         recipient=recipient,
         subject=subject,
         body=body,
+        html=html,
         starttls=settings.smtp_starttls,
     )

@@ -135,6 +135,7 @@ async def _send_claimed(session, email, sender: Transport) -> str:
                 recipient=email.recipient,
                 subject=email.subject,
                 body=email.body,
+                html=email.html,
                 starttls=settings.smtp_starttls,
             )
             async with session_factory() as record_session:
@@ -252,6 +253,7 @@ async def _send_reminder(session, email, sender: Transport) -> str:
                 recipient=email.recipient,
                 subject=email.subject,
                 body=email.body,
+                html=email.html,
                 starttls=settings.smtp_starttls,
             )
             async with session_factory() as record_session:

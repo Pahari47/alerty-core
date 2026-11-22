@@ -90,6 +90,34 @@ class _TestAlert:
     def dedup_key(self) -> None:
         return None
 
+    @property
+    def monitor_name(self) -> str:
+        return ""
+
+    @property
+    def project_name(self) -> None:
+        return None
+
+    @property
+    def monitor_url(self) -> None:
+        return None
+
+    @property
+    def down_for(self) -> None:
+        return None
+
+    @property
+    def body(self) -> None:
+        return None
+
+    @property
+    def description(self) -> None:
+        return None
+
+    @property
+    def occurred_stamp(self) -> str:
+        return ""
+
     def webhook_body(self) -> dict[str, str]:
         return {"event": "channel.test", "message": _TEST_TEXT}
 

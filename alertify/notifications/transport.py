@@ -47,6 +47,7 @@ class Transport(Protocol):
         subject: str,
         body: str,
         starttls: bool,
+        html: str | None = None,
     ) -> None: ...
 
 
@@ -123,6 +124,7 @@ class HttpxSmtpTransport:
         subject: str,
         body: str,
         starttls: bool,
+        html: str | None = None,
     ) -> None:
         await asyncio.to_thread(
             _smtp_send,
@@ -135,6 +137,7 @@ class HttpxSmtpTransport:
             subject=subject,
             body=body,
             starttls=starttls,
+            html=html,
         )
 
 
@@ -149,12 +152,15 @@ def _smtp_send(
     subject: str,
     body: str,
     starttls: bool,
+    html: str | None = None,
 ) -> None:
     message = EmailMessage()
     message["From"] = sender
     message["To"] = recipient
     message["Subject"] = subject
     message.set_content(body)
+    if html:
+        message.add_alternative(html, subtype="html")
     try:
         with smtplib.SMTP(host, port, timeout=_TIMEOUT_SECONDS) as smtp:
             if starttls:

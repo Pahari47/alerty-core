@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 from alertify.db.models.enums import MemberRole
 from alertify.db.models.identity import User, Workspace, WorkspaceMember
 from alertify.db.models.monitoring import Incident, Monitor, Project
+from alertify.notifications.mail_html import render_report_html
 from alertify.reports.format import UNGROUPED, ReportedMonitor, render_report
 from alertify.reports.schedule import (
     as_utc,
@@ -35,6 +36,7 @@ class ReportEmail:
     recipient: str
     subject: str
     body: str
+    html: str
 
 
 @dataclass(frozen=True)
@@ -206,13 +208,15 @@ async def _build_email(
         previous_start,
         previous_end,
     )
-    subject, body = render_report(workspace.report, _groups(counted, projects))
+    groups = _groups(counted, projects)
+    subject, body = render_report(workspace.report, groups)
     return ReportEmail(
         workspace_id=workspace.id,
         period_key=period_key,
         recipient=recipient,
         subject=subject,
         body=body,
+        html=render_report_html(workspace.report, groups),
     )
 
 

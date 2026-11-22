@@ -24,7 +24,9 @@ _API = "https://api.telegram.org/bot{token}/sendMessage"
 
 
 async def send(message: ChannelMessage, channel: Channel, transport: Transport) -> None:
-    token, payload = _request(channel.config, _clip(message.text))
+    text, extra = _outgoing(message)
+    token, payload = _request(channel.config, text)
+    payload.update(extra)
     response = await transport.request("POST", _API.format(token=token), json=payload)
     raise_for_status(response.status_code)
 
@@ -132,6 +134,44 @@ def _has_project_id(config: dict[str, Any]) -> bool:
     if isinstance(value, str) and not value.strip():
         return False
     return True
+
+
+def _outgoing(message: ChannelMessage) -> tuple[str, dict[str, Any]]:
+    """HTML for a real alert. A test, or a clip that lands in a tag, stays plain.
+
+    A message that only carries text, such as an older caller, stays plain too.
+    """
+    kind = getattr(message, "kind", None)
+    if kind not in ("down", "recovered"):
+        return _clip(message.text), {}
+    html = _html_text(message.text)
+    if len(html) <= _TEXT_LIMIT:
+        return html, {"parse_mode": "HTML"}
+    clipped = html[:_TEXT_LIMIT]
+    if _cut_inside_tag(clipped) or "</b>" not in clipped:
+        return _clip(message.text), {}
+    return clipped, {"parse_mode": "HTML"}
+
+
+def _html_text(text: str) -> str:
+    lines = text.split("\n")
+    first = _escape(lines[0])
+    html = f"<b>{first}</b>"
+    if len(lines) > 1:
+        html = f"{html}\n{_escape('\n'.join(lines[1:]))}"
+    return html
+
+
+def _escape(value: str) -> str:
+    return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _cut_inside_tag(text: str) -> bool:
+    """True when the kept text ends between ``<`` and ``>``."""
+    opened = text.rfind("<")
+    if opened < 0:
+        return False
+    return ">" not in text[opened:]
 
 
 def _clip(text: str) -> str:

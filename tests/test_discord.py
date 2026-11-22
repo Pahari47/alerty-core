@@ -266,48 +266,57 @@ async def test_discord_test_send_posts_the_sentence_and_hides_the_url(
     assert "discord.com" not in caplog.text
 
 
-async def test_discord_alert_posts_the_same_text_slack_sends() -> None:
+async def test_discord_alert_posts_an_embed() -> None:
     down = _message(body=_BODY, description=_RUNBOOK)
     discord = _FakeTransport()
-    slack = _FakeTransport()
     await send(down, _channel({"webhook_url": _DISCORD_URL}), discord)
-    await send(down, _slack({"webhook_url": _SLACK_URL}), slack)
     assert discord.requests[0]["method"] == "POST"
     assert discord.requests[0]["url"] == _DISCORD_URL
-    content = discord.requests[0]["json"]["content"]
-    assert content == slack.requests[0]["json"]["text"]
-    assert content == down.text
-    assert "Nightly backup" in content
-    assert f"Runbook: {_RUNBOOK}" in content
-    assert _BODY in content
+    assert discord.requests[0]["json"] == {
+        "content": "Down: Nightly backup",
+        "embeds": [
+            {
+                "title": "Down: Nightly backup",
+                "description": f"Runbook: {_RUNBOOK}\n\nLast ping:\n{_BODY}",
+                "color": 0xC0392B,
+                "fields": [
+                    {"name": "Time", "value": "2026-03-13 15:04:00 UTC", "inline": True},
+                ],
+            }
+        ],
+    }
 
     recovered = _message("monitor.recovered")
     recovery = _FakeTransport()
     await send(recovered, _channel({"webhook_url": _DISCORD_URL}), recovery)
-    assert recovery.requests[0]["json"] == {"content": recovered.text}
-    assert recovered.text.startswith("Nightly backup has recovered.")
+    assert recovery.requests[0]["json"] == {
+        "content": "Recovered: Nightly backup",
+        "embeds": [
+            {
+                "title": "Recovered: Nightly backup",
+                "color": 0x217646,
+                "fields": [
+                    {"name": "Time", "value": "2026-03-13 15:04:00 UTC", "inline": True},
+                ],
+            }
+        ],
+    }
 
 
-async def test_discord_cuts_content_longer_than_2000_without_an_ellipsis() -> None:
-    line = _message().text
-    exact = _message(body="y" * (2000 - len(line) - 2))
-    assert len(exact.text) == 2000
-    fitting = _FakeTransport()
-    await send(exact, _channel({"webhook_url": _DISCORD_URL}), fitting)
-    assert fitting.requests[0]["json"]["content"] == exact.text
-
-    long = _message(body="x" * 3000, description=_RUNBOOK)
-    assert len(long.text) > 2000
+async def test_discord_cuts_the_embed_description_at_4096_without_an_ellipsis() -> None:
+    long = _message(body="x" * 5000, description=_RUNBOOK)
+    full = f"Runbook: {_RUNBOOK}\n\nLast ping:\n{'x' * 5000}"
+    assert len(full) > 4096
     discord = _FakeTransport()
-    slack = _FakeTransport()
     await send(long, _channel({"webhook_url": _DISCORD_URL}), discord)
-    await send(long, _slack({"webhook_url": _SLACK_URL}), slack)
-    content = discord.requests[0]["json"]["content"]
-    assert content == long.text[:2000]
-    assert content == slack.requests[0]["json"]["text"][:2000]
-    assert len(content) == 2000
-    assert content.startswith("Nightly backup is down.")
-    assert not content.endswith("...")
+    payload = discord.requests[0]["json"]
+    assert payload["content"] == "Down: Nightly backup"
+    assert len(payload["content"]) < 2000
+    description = payload["embeds"][0]["description"]
+    assert description == full[:4096]
+    assert len(description) == 4096
+    assert description.startswith(f"Runbook: {_RUNBOOK}")
+    assert not description.endswith("...")
 
 
 async def test_non_https_discord_url_is_rejected_and_stores_nothing(
@@ -861,7 +870,7 @@ async def test_bot_channel_stores_discord_names_not_the_request(
 async def test_bot_send_posts_cut_content_and_hides_the_token(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    long = _message(body="x" * 3000, description=_RUNBOOK)
+    long = _message(body="x" * 5000, description=_RUNBOOK)
     transport = _FakeTransport()
     channel = _channel(
         {
@@ -877,9 +886,11 @@ async def test_bot_send_posts_cut_content_and_hides_the_token(
     request = transport.requests[0]
     assert request["method"] == "POST"
     assert request["url"] == f"https://discord.com/api/v10/channels/{_CHANNEL}/messages"
-    assert request["json"] == {"content": long.text[:2000]}
-    assert len(request["json"]["content"]) == 2000
-    assert not request["json"]["content"].endswith("...")
+    full = f"Runbook: {_RUNBOOK}\n\nLast ping:\n{'x' * 5000}"
+    assert request["json"]["content"] == "Down: Nightly backup"
+    assert request["json"]["embeds"][0]["description"] == full[:4096]
+    assert len(request["json"]["embeds"][0]["description"]) == 4096
+    assert not request["json"]["embeds"][0]["description"].endswith("...")
     if request["headers"].get("Authorization") != f"Bot {_BOT_TOKEN}":
         raise AssertionError("bot send Authorization header was not the test token")
     _assert_token_absent(caplog.text)
