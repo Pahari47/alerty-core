@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from alertify.config import settings
 from alertify.db.models.delivery import Channel, Event, Notification, NotificationAttempt
 from alertify.db.models.enums import (
     AlertMode,
@@ -19,16 +20,18 @@ from alertify.db.models.enums import (
     NotificationAttemptStatus,
     NotificationStatus,
 )
-from alertify.db.models.monitoring import Monitor
+from alertify.db.models.monitoring import Incident, Monitor, Project
 from alertify.monitors.channels import channels_for_alert
 from alertify.notifications.errors import DeliveryError
 from alertify.notifications.message import AlertMessage
+from alertify.reports.format import format_duration
 
 Sender = Callable[[AlertMessage, Channel], Awaitable[None]]
 
 _DELIVERABLE = (EventType.MONITOR_DOWN.value, EventType.MONITOR_RECOVERED.value)
 _ERROR_LIMIT = 500
 _BACKOFF_CAP_SECONDS = 960
+_RECOVERY_WINDOW = timedelta(minutes=2)
 
 
 async def enqueue_one(session: AsyncSession, now: datetime) -> Event | None:
@@ -170,6 +173,9 @@ async def deliver_one(
         workspace_id=notification.workspace_id,
         body=_payload_body(event.payload),
         description=_payload_description(event.payload),
+        project_name=await _project_name(session, monitor),
+        monitor_url=_monitor_url(monitor.id),
+        down_for=await _down_for(session, monitor, event),
     )
     try:
         await sender(message, channel)
@@ -276,6 +282,61 @@ def _delay_seconds(attempt: int) -> int:
     if shift >= 4:
         return _BACKOFF_CAP_SECONDS
     return 60 * (2 ** shift)
+
+
+async def _project_name(session: AsyncSession, monitor: Monitor) -> str | None:
+    """The project's name in this workspace. A missing row leaves it unset.
+
+    The name is not logged, and a missing project does not fail the send.
+    """
+    if monitor.project_id is None:
+        return None
+    name = await session.scalar(
+        select(Project.name).where(
+            Project.id == monitor.project_id,
+            Project.workspace_id == monitor.workspace_id,
+        )
+    )
+    if not isinstance(name, str) or name == "":
+        return None
+    return name
+
+
+def _monitor_url(monitor_id: uuid.UUID) -> str | None:
+    """Dashboard link. A blank origin omits it. The URL is not logged."""
+    origin = settings.frontend_origin.strip()
+    if not origin:
+        return None
+    return f"{origin.rstrip('/')}/monitors/{monitor_id}"
+
+
+async def _down_for(session: AsyncSession, monitor: Monitor, event: Event) -> str | None:
+    """Recovery duration when the latest resolved incident matches this event.
+
+    The incident must belong to this monitor and workspace, and its
+    ``resolved_at`` must be within two minutes of the event. The formatted
+    duration is not logged. A down event has no duration.
+    """
+    if event.type != EventType.MONITOR_RECOVERED.value:
+        return None
+    incident = await session.scalar(
+        select(Incident)
+        .where(
+            Incident.monitor_id == monitor.id,
+            Incident.workspace_id == monitor.workspace_id,
+            Incident.resolved_at.is_not(None),
+        )
+        .order_by(Incident.resolved_at.desc())
+        .limit(1)
+    )
+    if incident is None or incident.resolved_at is None:
+        return None
+    if abs(incident.resolved_at - event.created_at) > _RECOVERY_WINDOW:
+        return None
+    seconds = int((incident.resolved_at - incident.started_at).total_seconds())
+    if seconds < 0:
+        return None
+    return format_duration(seconds)
 
 
 def _payload_body(payload: object) -> str | None:

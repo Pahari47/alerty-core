@@ -471,6 +471,7 @@ async def test_deliver_test_alert_sends_the_fixed_sentence(
     assert email_transport.requests == []
     assert email_transport.emails[0]["subject"] == _TEST_TEXT
     assert email_transport.emails[0]["body"] == _TEST_TEXT
+    assert email_transport.emails[0]["html"] is None
     assert email_transport.emails[0]["recipient"] == "ada@example.com"
     assert "smtp-secret" not in email_transport.emails[0]["subject"]
     assert "smtp-secret" not in email_transport.emails[0]["body"]

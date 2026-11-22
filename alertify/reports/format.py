@@ -59,11 +59,30 @@ def downtime_word(count: int) -> str:
     return "downtimes"
 
 
+def status_label(status: str) -> str:
+    """The word shown for a monitor status. Unknown statuses cannot be rendered."""
+    label = _STATUS_LABELS.get(status)
+    if label is None:
+        raise ValueError("monitor status is not reportable")
+    return label
+
+
+def report_summary(groups: list[tuple[str, list[ReportedMonitor]]]) -> str:
+    """``{n} monitor`` or ``{n} monitors``, then down count and downtime.
+
+    Down means status ``down``. Downtime is the sum of ``current_seconds``.
+    One monitor uses the singular. Zero and every larger count use the plural.
+    """
+    monitors = [monitor for _name, rows in groups for monitor in rows]
+    down = sum(1 for monitor in monitors if monitor.status == MonitorStatus.DOWN.value)
+    seconds = sum(monitor.current_seconds for monitor in monitors)
+    word = "monitor" if len(monitors) == 1 else "monitors"
+    return f"{len(monitors)} {word}. {down} down. Downtime {format_duration(seconds)}."
+
+
 def monitor_line(monitor: ReportedMonitor) -> str:
     """One monitor line. The separator is an em dash surrounded by spaces."""
-    status = _STATUS_LABELS.get(monitor.status)
-    if status is None:
-        raise ValueError("monitor status is not reportable")
+    status = status_label(monitor.status)
     current = (
         f"this month {monitor.current_count} {downtime_word(monitor.current_count)}, "
         f"{format_duration(monitor.current_seconds)}"
@@ -81,13 +100,13 @@ def render_report(
 ) -> tuple[str, str]:
     """Return ``(subject, body)``. The body ends with a single newline.
 
-    A blank line follows the title. A blank line separates groups. There is
-    no extra blank line after the last monitor.
+    The summary line follows the title, then a blank line. A blank line
+    separates groups. There is no extra blank line after the last monitor.
     """
     title = _TITLES.get(cadence)
     if title is None:
         raise ValueError("report cadence cannot be rendered")
-    lines = [title, ""]
+    lines = [title, report_summary(groups), ""]
     for index, (name, monitors) in enumerate(groups):
         if index:
             lines.append("")

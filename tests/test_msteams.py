@@ -183,52 +183,78 @@ async def test_msteams_test_send_posts_the_card_and_hides_the_url(
     assert "outlook.office.com" not in caplog.text
 
 
-async def test_msteams_alert_posts_the_same_text_slack_sends() -> None:
+def _alert_card(message: AlertMessage) -> dict[str, Any]:
+    body: list[dict[str, Any]] = [
+        {
+            "type": "TextBlock",
+            "text": message.subject,
+            "wrap": True,
+            "weight": "Bolder",
+            "color": "Attention" if message.kind == "down" else "Good",
+        },
+        {
+            "type": "FactSet",
+            "facts": [{"title": "Time", "value": message.occurred_stamp}],
+        },
+    ]
+    if message.description:
+        body.append({"type": "TextBlock", "text": f"Runbook: {message.description}", "wrap": True})
+    if message.body:
+        body.append({"type": "TextBlock", "text": message.body, "wrap": True})
+    return {
+        "type": "message",
+        "attachments": [
+            {
+                "contentType": "application/vnd.microsoft.card.adaptive",
+                "content": {
+                    "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                    "type": "AdaptiveCard",
+                    "version": "1.4",
+                    "body": body,
+                },
+            }
+        ],
+    }
+
+
+async def test_msteams_alert_posts_a_card() -> None:
     down = _message(body=_BODY, description=_RUNBOOK)
     teams = _FakeTransport()
-    slack = _FakeTransport()
     await send(down, _channel({"webhook_url": _TEAMS_URL}), teams)
-    await send(down, _slack({"webhook_url": _SLACK_URL}), slack)
     assert teams.requests[0]["method"] == "POST"
     assert teams.requests[0]["url"] == _TEAMS_URL
-    text = teams.requests[0]["json"]["attachments"][0]["content"]["body"][0]["text"]
-    assert teams.requests[0]["json"] == _card(down.text)
-    assert text == slack.requests[0]["json"]["text"]
-    assert text == down.text
-    assert "Nightly backup" in text
-    assert f"Runbook: {_RUNBOOK}" in text
-    assert _BODY in text
+    assert teams.requests[0]["json"] == _alert_card(down)
 
     recovered = _message("monitor.recovered")
     recovery = _FakeTransport()
     await send(recovered, _channel({"webhook_url": _TEAMS_URL}), recovery)
-    assert recovery.requests[0]["json"] == _card(recovered.text)
-    assert recovered.text.startswith("Nightly backup has recovered.")
-    posted = recovery.requests[0]["json"]["attachments"][0]["content"]["body"][0]["text"]
-    assert posted.startswith("Nightly backup has recovered.")
+    assert recovery.requests[0]["json"] == _alert_card(recovered)
+    title = recovery.requests[0]["json"]["attachments"][0]["content"]["body"][0]
+    assert title["text"] == "Recovered: Nightly backup"
+    assert title["color"] == "Good"
 
 
 async def test_msteams_cuts_text_longer_than_20000_without_an_ellipsis() -> None:
-    line = _message().text
-    exact = _message(body="y" * (_TEXT_LIMIT - len(line) - 2))
-    assert len(exact.text) == _TEXT_LIMIT
     fitting = _FakeTransport()
+    exact = _message(body="y" * _TEXT_LIMIT)
     await send(exact, _channel({"webhook_url": _TEAMS_URL}), fitting)
-    assert fitting.requests[0]["json"] == _card(exact.text)
+    exact_body = fitting.requests[0]["json"]["attachments"][0]["content"]["body"]
+    assert exact_body[-1]["text"] == "y" * _TEXT_LIMIT
 
     long = _message(body="x" * 25000, description=_RUNBOOK)
-    assert len(long.text) > _TEXT_LIMIT
+    joined = f"Runbook: {_RUNBOOK}\n\n{'x' * 25000}"
+    assert len(joined) > _TEXT_LIMIT
     teams = _FakeTransport()
-    slack = _FakeTransport()
     await send(long, _channel({"webhook_url": _TEAMS_URL}), teams)
-    await send(long, _slack({"webhook_url": _SLACK_URL}), slack)
-    text = teams.requests[0]["json"]["attachments"][0]["content"]["body"][0]["text"]
-    assert teams.requests[0]["json"] == _card(long.text[:_TEXT_LIMIT])
-    assert text == long.text[:_TEXT_LIMIT]
-    assert text == slack.requests[0]["json"]["text"][:_TEXT_LIMIT]
-    assert len(text) == _TEXT_LIMIT
-    assert text.startswith("Nightly backup is down.")
-    assert not text.endswith("...")
+    blocks = teams.requests[0]["json"]["attachments"][0]["content"]["body"]
+    assert blocks[0]["text"] == "Down: Nightly backup"
+    assert blocks[2]["text"] == f"Runbook: {_RUNBOOK}"
+    prefix = f"Runbook: {_RUNBOOK}\n\n"
+    assert blocks[3]["text"] == joined[len(prefix) : _TEXT_LIMIT]
+    posted = f"{blocks[2]['text']}\n\n{blocks[3]['text']}"
+    assert posted == joined[:_TEXT_LIMIT]
+    assert len(posted) == _TEXT_LIMIT
+    assert not blocks[3]["text"].endswith("...")
 
 
 async def test_non_https_msteams_url_is_rejected_and_stores_nothing(

@@ -223,7 +223,7 @@ async def test_down_and_recovery_use_the_email_text(apprise_calls: _Calls) -> No
     down = _message(body=_BODY, description=_RUNBOOK)
     await send(down, _channel({"url": _URL}), _Transport())
     assert apprise_calls.notifications[0] == {"title": down.subject, "body": down.text}
-    assert down.subject == "Nightly backup is down."
+    assert down.subject == "Down: Nightly backup"
     assert "Nightly backup" in down.text
     assert f"Runbook: {_RUNBOOK}" in down.text
     assert _BODY in down.text
@@ -231,7 +231,7 @@ async def test_down_and_recovery_use_the_email_text(apprise_calls: _Calls) -> No
     recovered = _message("monitor.recovered")
     await send(recovered, _channel({"url": _URL}), _Transport())
     assert apprise_calls.notifications[1]["title"] == recovered.subject
-    assert recovered.subject == "Nightly backup has recovered."
+    assert recovered.subject == "Recovered: Nightly backup"
     assert apprise_calls.notifications[1]["body"] == recovered.text
 
 

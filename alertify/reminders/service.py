@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 from alertify.db.models.enums import MemberRole, MonitorStatus, ReminderCadence
 from alertify.db.models.identity import User, Workspace, WorkspaceMember
 from alertify.db.models.monitoring import Incident, Monitor, Project
+from alertify.notifications.mail_html import render_reminder_html
 from alertify.reminders.format import render_reminder
 from alertify.reminders.schedule import as_utc, interval_for, is_due, whole_seconds
 from alertify.reports.format import UNGROUPED
@@ -30,6 +31,7 @@ class ReminderEmail:
     recipient: str
     subject: str
     body: str
+    html: str
     sent_at: datetime
 
 
@@ -88,9 +90,8 @@ async def claim_due_reminder(
         await session.flush()
         return DueReminder(workspace_id=workspace.id, email=None)
     ordered = sorted(listed, key=lambda row: (-row.seconds, row.name, row.monitor_id))
-    subject, body = render_reminder(
-        [(row.name, row.project, row.seconds) for row in ordered]
-    )
+    rows = [(row.name, row.project, row.seconds) for row in ordered]
+    subject, body = render_reminder(rows)
     await session.flush()
     return DueReminder(
         workspace_id=workspace.id,
@@ -99,6 +100,7 @@ async def claim_due_reminder(
             recipient=recipient,
             subject=subject,
             body=body,
+            html=render_reminder_html(subject, rows),
             sent_at=moment,
         ),
     )

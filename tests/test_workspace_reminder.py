@@ -28,9 +28,14 @@ from tests.conftest import _open_client
 UTC = timezone.utc
 _PASSWORD = "correct-horse"
 _INTERVAL = {"type": "interval", "every": 30, "unit": "minutes"}
-_TITLE = "Alerty down reminder"
+def _subject(count: int) -> str:
+    if count == 1:
+        return "Still down: 1 monitor"
+    return f"Still down: {count} monitors"
+
+
 _EXAMPLE = (
-    "Alerty down reminder\n"
+    "Still down: 2 monitors\n"
     "\n"
     "Nightly backup \u2014 Client work \u2014 2h 5m\n"
     "Heartbeat \u2014 Ungrouped \u2014 10m 0s\n"
@@ -76,7 +81,7 @@ def _line(name: str, project: str, duration: str) -> str:
 
 
 def _body(lines: list[str]) -> str:
-    return _TITLE + "\n\n" + "\n".join(lines) + "\n"
+    return _subject(len(lines)) + "\n\n" + "\n".join(lines) + "\n"
 
 
 async def _signup_client(
@@ -198,8 +203,11 @@ def test_reminder_text() -> None:
             ("Heartbeat", "Ungrouped", 600),
         ]
     )
-    assert subject == _TITLE
+    assert subject == _subject(2)
     assert body == _EXAMPLE
+    one_subject, one_body = render_reminder([("Heartbeat", "Ungrouped", 3600)])
+    assert one_subject == "Still down: 1 monitor"
+    assert one_body == "Still down: 1 monitor\n\nHeartbeat \u2014 Ungrouped \u2014 1h\n"
     assert subject == body.splitlines()[0]
     assert body.endswith("\n")
     assert not body.endswith("\n\n")
@@ -457,7 +465,7 @@ async def test_hourly_waits_until_the_outage_is_an_hour_old(smtp: None) -> None:
     assert len(transport.messages) == 1
     message = transport.messages[0]
     assert message["recipient"] == "winner@example.com"
-    assert message["subject"] == _TITLE
+    assert message["subject"] == _subject(1)
     assert message["body"] == _body([_line("Heartbeat", "Client work", "1h")])
     assert message["subject"] == str(message["body"]).splitlines()[0]
     assert message["host"] == "smtp.example.com"
@@ -603,8 +611,10 @@ async def test_two_down_monitors_list_the_longer_one_first(smtp: None) -> None:
         await session.commit()
 
     assert await run_reminder_pass(send_at, transport=transport) == 1
-    assert transport.messages[0]["subject"] == _TITLE
+    assert transport.messages[0]["subject"] == _subject(2)
     assert transport.messages[0]["body"] == _EXAMPLE
+    assert "Still down: 2 monitors" in str(transport.messages[0]["html"])
+    assert "Nightly backup" in str(transport.messages[0]["html"])
     assert "Silent" not in str(transport.messages[0]["body"])
     assert "Closed" not in str(transport.messages[0]["body"])
     assert "Awake" not in str(transport.messages[0]["body"])
@@ -959,7 +969,7 @@ async def test_run_once_sends_the_report_then_the_reminder(smtp: None) -> None:
     await run_once(moment, transport=transport)
     assert [message["subject"] for message in transport.messages] == [
         "Alerty monthly report",
-        _TITLE,
+        _subject(1),
     ]
     assert (await _state(workspace_id))["report_sent_period"] == "monthly:2026-03"
     assert (await _state(workspace_id))["reminder_sent_at"] == moment
@@ -998,7 +1008,7 @@ async def test_report_failure_still_sends_the_reminder(
     with caplog.at_level(logging.ERROR):
         await run_once(moment, transport=transport)
     assert "workspace report pass failed" in caplog.text
-    assert [message["subject"] for message in transport.messages] == [_TITLE]
+    assert [message["subject"] for message in transport.messages] == [_subject(1)]
 
 
 async def test_reminder_failure_does_not_undo_a_down_monitor(

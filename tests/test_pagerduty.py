@@ -175,7 +175,7 @@ async def test_pagerduty_down_alert_triggers_with_the_monitor_id() -> None:
     await send(down, _channel(_STORED), transport)
     assert down.kind == "down"
     assert down.dedup_key == str(_MONITOR_ID)
-    assert down.subject == "Nightly backup is down."
+    assert down.subject == "Down: Nightly backup"
     assert transport.requests == [
         {
             "method": "POST",
@@ -185,7 +185,7 @@ async def test_pagerduty_down_alert_triggers_with_the_monitor_id() -> None:
                 "event_action": "trigger",
                 "dedup_key": str(_MONITOR_ID),
                 "payload": {
-                    "summary": "Nightly backup is down.",
+                    "summary": "Down: Nightly backup",
                     "source": "alerty",
                     "severity": "critical",
                     "custom_details": {"message": down.text},
@@ -222,7 +222,7 @@ async def test_pagerduty_recovery_resolves_with_the_same_dedup_key() -> None:
 
 async def test_pagerduty_cuts_custom_details_on_a_code_point() -> None:
     line = _message().text
-    glue = f"{line}\n\n"
+    glue = f"{line}\n\nLast ping:\n"
     emoji = "😀"
     assert len(emoji.encode("utf-8")) == 4
     pad = 1022 - len(glue.encode("utf-8"))
@@ -239,7 +239,7 @@ async def test_pagerduty_cuts_custom_details_on_a_code_point() -> None:
     posted_bytes = posted.encode("utf-8")
     assert len(posted_bytes) <= 1024
     assert len(posted_bytes) == 1022
-    assert posted.startswith("Nightly backup is down.")
+    assert posted.startswith("Down: Nightly backup")
     assert raw.startswith(posted_bytes)
     assert not posted.endswith("...")
     assert emoji not in posted

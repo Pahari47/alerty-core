@@ -24,8 +24,19 @@ async def send(message: ChannelMessage, channel: Channel, transport: Transport) 
         recipient=recipient,
         subject=message.subject,
         body=message.text,
+        html=_html(message),
         starttls=settings.smtp_starttls,
     )
+
+
+def _html(message: ChannelMessage) -> str | None:
+    """Rendered alert for a real down or recovery. A test stays plain text."""
+    if message.kind not in ("down", "recovered"):
+        return None
+    # Imported here so this module can load while the HTML module is still starting.
+    from alertify.notifications.mail_html import render_alert_html
+
+    return render_alert_html(message)
 
 
 def _recipient(config: object) -> str:

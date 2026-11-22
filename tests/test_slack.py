@@ -774,7 +774,29 @@ async def test_send_posts_text_and_the_test_sentence_hides_the_webhook(
         await deliver_test_alert(_channel({"webhook_url": _WEBHOOK}), transport)
     assert transport.requests[0]["method"] == "POST"
     assert transport.requests[0]["url"] == _WEBHOOK
-    assert transport.requests[0]["json"] == {"text": message.text}
+    assert transport.requests[0]["json"] == {
+        "text": "Down: Nightly backup",
+        "attachments": [
+            {
+                "color": "#C0392B",
+                "blocks": [
+                    {
+                        "type": "header",
+                        "text": {"type": "plain_text", "text": "Down: Nightly backup"},
+                    },
+                    {
+                        "type": "section",
+                        "fields": [
+                            {
+                                "type": "mrkdwn",
+                                "text": "*Time:*\n2026-03-13 15:04:00 UTC",
+                            }
+                        ],
+                    },
+                ],
+            }
+        ],
+    }
     assert transport.requests[1]["json"] == {"text": _TEST_TEXT}
     _assert_secrets_absent(caplog.text)
 

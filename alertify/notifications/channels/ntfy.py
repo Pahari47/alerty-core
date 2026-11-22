@@ -1,6 +1,7 @@
 """Publish the alert text to an ntfy topic."""
 
 import re
+from typing import Any
 from urllib.parse import urlsplit
 
 from alertify.db.models.delivery import Channel
@@ -21,10 +22,20 @@ async def send(message: ChannelMessage, channel: Channel, transport: Transport) 
     headers = None
     if token is not None:
         headers = {"Authorization": f"Bearer {token}"}
+    payload: dict[str, Any] = {
+        "title": message.subject,
+        "message": _fit_message(message.text),
+    }
+    if message.kind == "down":
+        payload["priority"] = 5
+    elif message.kind == "recovered":
+        payload["priority"] = 3
+    if message.monitor_url:
+        payload["click"] = message.monitor_url
     response = await transport.request(
         "POST",
         f"{server_url}/{topic}",
-        json={"title": message.subject, "message": _fit_message(message.text)},
+        json=payload,
         headers=headers,
     )
     raise_for_status(response.status_code)

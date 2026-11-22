@@ -81,8 +81,8 @@ def _line(
     )
 
 
-def _body(title: str, groups: list[tuple[str, list[str]]]) -> str:
-    lines = [title, ""]
+def _body(title: str, summary: str, groups: list[tuple[str, list[str]]]) -> str:
+    lines = [title, summary, ""]
     for index, (name, monitors) in enumerate(groups):
         if index:
             lines.append("")
@@ -192,16 +192,17 @@ async def test_duration_words_and_report_text() -> None:
     assert monitor_line(ReportedMonitor("Loose", "new", 0, 0, 0, 0)) == _line(
         "Loose", "New", 0, "0s", 0, "0s"
     )
-    subject, body = render_report(
-        "weekly",
-        [
-            ("Alpha", [ReportedMonitor("A", "down", 1, 45, 0, 0)]),
-            ("Ungrouped", [ReportedMonitor("B", "paused", 0, 0, 0, 0)]),
-        ],
-    )
+    counted = [
+        ("Alpha", [ReportedMonitor("A", "down", 1, 45, 0, 0)]),
+        ("Ungrouped", [ReportedMonitor("B", "paused", 0, 0, 0, 0)]),
+    ]
+    subject, body = render_report("weekly", counted)
     assert subject == "Alerty weekly report"
+    one = [("Ungrouped", [ReportedMonitor("Heartbeat", "up", 0, 0, 0, 0)])]
+    assert render_report("monthly", one)[1].splitlines()[1] == "1 monitor. 0 down. Downtime 0s."
     assert body == (
         "Alerty weekly report\n"
+        "2 monitors. 1 down. Downtime 45s.\n"
         "\n"
         "Alpha\n"
         "A \u2014 Down \u2014 this month 1 downtime, 45s \u2014 last month 0 downtimes, 0s\n"
@@ -209,6 +210,19 @@ async def test_duration_words_and_report_text() -> None:
         "Ungrouped\n"
         "B \u2014 Paused \u2014 this month 0 downtimes, 0s \u2014 last month 0 downtimes, 0s\n"
     )
+    summary_groups = [
+        (
+            "Clients",
+            [
+                ReportedMonitor("One", "down", 1, 7200, 0, 0),
+                ReportedMonitor("Two", "up", 0, 240, 0, 0),
+                ReportedMonitor("Three", "up", 0, 0, 0, 0),
+            ],
+        )
+    ]
+    summary_subject, summary_body = render_report("weekly", summary_groups)
+    assert summary_subject == "Alerty weekly report"
+    assert summary_body.splitlines()[1] == "3 monitors. 1 down. Downtime 2h 4m."
     assert subject == body.splitlines()[0]
     assert body.endswith("\n")
     assert not body.endswith("\n\n")
@@ -534,6 +548,7 @@ async def test_monthly_report_groups_monitors_and_splits_open_incidents(smtp: No
     assert message["starttls"] is False
     expected = _body(
         "Alerty monthly report",
+        "5 monitors. 1 down. Downtime 2h 4m.",
         [
             (
                 "Alpha",
@@ -548,6 +563,9 @@ async def test_monthly_report_groups_monitors_and_splits_open_incidents(smtp: No
         ],
     )
     assert message["body"] == expected
+    assert "5 monitors. 1 down. Downtime 2h 4m." in str(message["html"])
+    assert "This message was sent by Alerty." in str(message["html"])
+    assert "Sync" in str(message["html"])
     assert message["subject"] == str(message["body"]).splitlines()[0]
     assert await _state(workspace_id) == {
         "report": "monthly",
@@ -621,6 +639,7 @@ async def test_enabling_during_the_month_waits_until_the_next_month(smtp: None) 
     assert transport.messages[0]["subject"] == "Alerty monthly report"
     assert transport.messages[0]["body"] == _body(
         "Alerty monthly report",
+        "1 monitor. 0 down. Downtime 0s.",
         [("Ungrouped", [_line("Heartbeat", "Up", 0, "0s", 0, "0s")])],
     )
     assert (await _state(workspace_id))["report_sent_period"] == "monthly:2026-04"
