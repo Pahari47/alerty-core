@@ -1,6 +1,7 @@
 """HTTP bodies for /v1/monitors."""
 
 import uuid
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
@@ -19,6 +20,7 @@ from alertify.config import settings
 from alertify.db.models.enums import ScheduleType
 from alertify.db.models.monitoring import Incident, Monitor, Ping
 from alertify.incidents import IncidentHistory, MonthDowntime
+from alertify.monitors.channels import AlertChannel
 from alertify.monitors.slug import is_legal_slug
 from services.api.badge_drawing import badge_url_for
 
@@ -146,12 +148,20 @@ class TagBadgeResponse(BaseModel):
     badge_url: str
 
 
+class AlertChannelResponse(BaseModel):
+    id: uuid.UUID
+    name: str
+    type: str
+    enabled: bool
+
+
 class MonitorResponse(BaseModel):
     id: uuid.UUID
     name: str
     status: str
     running: bool
     project_id: uuid.UUID | None
+    project_name: str | None
     tags: list[str]
     grace_period_seconds: int
     schedule: ScheduleResponse
@@ -166,6 +176,7 @@ class MonitorResponse(BaseModel):
     channels_customized: bool
     channel_ids: list[uuid.UUID]
     group_ids: list[uuid.UUID]
+    alert_channels: list[AlertChannelResponse]
     only_post: bool
     description: str | None
     keyword_filtering: bool
@@ -197,6 +208,8 @@ def to_monitor_response(
     ping_key: str | None,
     *,
     reveal_secrets: bool,
+    project_name: str | None,
+    alert_channels: Sequence[AlertChannel],
 ) -> MonitorResponse:
     """A monitor that has never had its set replaced reports no channel ids.
 
@@ -204,8 +217,11 @@ def to_monitor_response(
     is supplied by the caller. It is not a column on the monitor.
     ``slug_ping_url`` is null when the monitor has no slug or the workspace
     has no ping key. ``ping_key`` is the workspace secret and is not logged.
-    A read-only caller leaves out the ping URL fields.
-    ``channel_ids`` stays the explicit stored ids.
+    A read-only caller leaves out the ping URL fields and still receives
+    ``project_name`` and ``alert_channels``. ``project_name`` is null when
+    the monitor has no project in this workspace. ``alert_channels`` is the
+    table's set, including a disabled channel that is selected. Config and
+    secrets are not copied. ``channel_ids`` stays the explicit stored ids.
     """
     stored = list(channel_ids) if monitor.channels_customized else []
     slug = monitor.slug
@@ -215,6 +231,7 @@ def to_monitor_response(
         status=monitor.status,
         running=running,
         project_id=monitor.project_id,
+        project_name=project_name,
         tags=list(monitor.tags),
         grace_period_seconds=monitor.grace_period_seconds,
         schedule=_schedule_response(monitor),
@@ -229,6 +246,15 @@ def to_monitor_response(
         channels_customized=monitor.channels_customized,
         channel_ids=stored,
         group_ids=list(group_ids),
+        alert_channels=[
+            AlertChannelResponse(
+                id=channel.id,
+                name=channel.name,
+                type=channel.type,
+                enabled=channel.enabled,
+            )
+            for channel in alert_channels
+        ],
         only_post=monitor.only_post,
         description=monitor.description,
         keyword_filtering=monitor.keyword_filtering,

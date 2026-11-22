@@ -29,6 +29,7 @@ _MONITOR_PUBLIC = {
     "status",
     "running",
     "project_id",
+    "project_name",
     "tags",
     "grace_period_seconds",
     "schedule",
@@ -40,6 +41,7 @@ _MONITOR_PUBLIC = {
     "channels_customized",
     "channel_ids",
     "group_ids",
+    "alert_channels",
     "only_post",
     "description",
     "keyword_filtering",
@@ -58,6 +60,7 @@ _PROJECT_PUBLIC = {
     "updated_at",
     "badge_token",
     "badge_url",
+    "monitors",
 }
 
 
@@ -187,6 +190,7 @@ async def test_read_only_key_lists_monitors_and_incidents_without_ping_url(
         assert nightly["schedule"] == _INTERVAL
         assert nightly["tags"] == ["db"]
         assert nightly["project_id"] == project_body["id"]
+        assert nightly["project_name"] == "Ops"
         assert nightly["slug"] == "nightly"
         assert nightly["running"] is False
         assert nightly["description"] is None
@@ -203,6 +207,7 @@ async def test_read_only_key_lists_monitors_and_incidents_without_ping_url(
         ]
         assert plain["slug"] is None
         assert plain["project_id"] == bare_body["project_id"]
+        assert plain["project_name"] == "Default"
         assert plain["description"] is None
         assert plain["keyword_filtering"] is False
         assert plain["failure_keywords"] == ""
@@ -211,6 +216,15 @@ async def test_read_only_key_lists_monitors_and_incidents_without_ping_url(
         assert plain["keyword_no_match"] == "failure"
         assert plain["last_ping_at"] is None
         assert plain["tag_badges"] == []
+        mail = {
+            "id": channel.json()["id"],
+            "name": "Mail",
+            "type": "email",
+            "enabled": True,
+        }
+        assert nightly["alert_channels"] == [mail]
+        assert plain["alert_channels"] == [mail]
+        assert "ada@example.com" not in monitors.text
         _assert_no_ping(monitors.text, ping_token, ping_url, slug_ping_url, ping_key)
 
         one = await bearer.get(f"/v1/monitors/{slugged_body['id']}", headers=headers)
@@ -224,8 +238,19 @@ async def test_read_only_key_lists_monitors_and_incidents_without_ping_url(
         ops = next(row for row in projects.json() if row["name"] == "Ops")
         assert set(ops) == _PROJECT_PUBLIC
         assert ops["badge_url"].endswith(ops["badge_token"])
+        assert ops["monitors"] == [
+            {
+                "id": slugged_body["id"],
+                "name": "Nightly backup",
+                "status": "new",
+                "running": False,
+            }
+        ]
         assert all(set(row) == _PROJECT_PUBLIC for row in projects.json())
-        _assert_no_ping(projects.text, ping_key)
+        for row in projects.json():
+            for item in row["monitors"]:
+                assert set(item) == {"id", "name", "status", "running"}
+        _assert_no_ping(projects.text, ping_token, ping_url, slug_ping_url, ping_key)
 
         workspace = await bearer.get("/v1/workspace", headers=headers)
         assert workspace.status_code == 200

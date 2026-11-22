@@ -1,5 +1,6 @@
 """Thin project routes. Rules live in alertify.projects."""
 
+from datetime import datetime, timezone
 from typing import NoReturn
 from uuid import UUID
 
@@ -16,6 +17,7 @@ from alertify.projects import (
     create_project,
     delete_project,
     list_projects,
+    monitors_for_projects,
     rename_project,
 )
 from services.api.deps import get_session
@@ -53,7 +55,12 @@ async def list_projects_route(
 ) -> list[ProjectResponse]:
     projects = await list_projects(session, context.workspace.id)
     tokens = await tokens_for_projects(session, projects)
-    return [to_project_response(project, tokens[project.id]) for project in projects]
+    now = datetime.now(timezone.utc)
+    monitors = await monitors_for_projects(session, context.workspace.id, projects, now)
+    return [
+        to_project_response(project, tokens[project.id], monitors[project.id])
+        for project in projects
+    ]
 
 
 @router.patch("/{project_id}", response_model=ProjectResponse)
@@ -93,7 +100,9 @@ async def delete_project_route(
 
 async def _project_response(session: AsyncSession, project: Project) -> ProjectResponse:
     tokens = await tokens_for_projects(session, [project])
-    return to_project_response(project, tokens[project.id])
+    now = datetime.now(timezone.utc)
+    monitors = await monitors_for_projects(session, project.workspace_id, [project], now)
+    return to_project_response(project, tokens[project.id], monitors[project.id])
 
 
 def _raise_domain(exc: Exception) -> NoReturn:

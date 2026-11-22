@@ -1,6 +1,7 @@
 """Heartbeat monitor rules."""
 
 from alertify.monitors.channels import (
+    alert_channels_by_monitor,
     channel_ids_by_monitor,
     channels_for_alert,
     list_monitor_channel_ids,
@@ -51,6 +52,7 @@ __all__ = [
     "ProjectNotFound",
     "SlugConflict",
     "ScheduleError",
+    "alert_channels_by_monitor",
     "change_monitor_status",
     "channel_ids_by_monitor",
     "channels_for_alert",

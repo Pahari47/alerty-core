@@ -5,15 +5,29 @@ deleted. An empty project is deleted, and its badge goes with it.
 """
 
 import uuid
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from alertify.badges import ensure_project_badge
 from alertify.db.models.monitoring import Monitor, Project
+from alertify.monitors.running import running_by_monitor
 from alertify.projects.errors import InvalidProject, ProjectNotEmpty, ProjectNotFound
 
 _NAME_MAX = 200
+
+
+@dataclass(frozen=True)
+class ProjectMonitor:
+    """A monitor row on a project response. Ping secrets are not included."""
+
+    id: uuid.UUID
+    name: str
+    status: str
+    running: bool
 
 
 async def create_project(
@@ -35,6 +49,69 @@ async def create_project(
     await ensure_project_badge(session, project)
     await session.refresh(project)
     return project
+
+
+async def project_names(
+    session: AsyncSession,
+    workspace_id: uuid.UUID,
+    project_ids: Sequence[uuid.UUID],
+) -> dict[uuid.UUID, str]:
+    """Current names for these projects in this workspace.
+
+    An id that is missing, or that belongs to another workspace, is absent.
+    """
+    unique = list(dict.fromkeys(project_ids))
+    if not unique:
+        return {}
+    rows = await session.execute(
+        select(Project.id, Project.name).where(
+            Project.workspace_id == workspace_id,
+            Project.id.in_(unique),
+        )
+    )
+    return {project_id: name for project_id, name in rows.all()}
+
+
+async def monitors_for_projects(
+    session: AsyncSession,
+    workspace_id: uuid.UUID,
+    projects: Sequence[Project],
+    now: datetime,
+) -> dict[uuid.UUID, list[ProjectMonitor]]:
+    """Monitors in each project, ordered by name, then id.
+
+    ``running`` is the same flag ``running_by_monitor`` reports for the
+    monitor list. A project in another workspace maps to an empty list.
+    The read does not include ping tokens or URLs.
+    """
+    result: dict[uuid.UUID, list[ProjectMonitor]] = {project.id: [] for project in projects}
+    owned_ids = [project.id for project in projects if project.workspace_id == workspace_id]
+    if not owned_ids:
+        return result
+
+    monitors = list(
+        await session.scalars(
+            select(Monitor)
+            .where(
+                Monitor.workspace_id == workspace_id,
+                Monitor.project_id.in_(owned_ids),
+            )
+            .order_by(Monitor.name.asc(), Monitor.id.asc())
+        )
+    )
+    running = await running_by_monitor(session, workspace_id, monitors, now)
+    for monitor in monitors:
+        if monitor.project_id not in result:
+            continue
+        result[monitor.project_id].append(
+            ProjectMonitor(
+                id=monitor.id,
+                name=monitor.name,
+                status=monitor.status,
+                running=running[monitor.id],
+            )
+        )
+    return result
 
 
 async def list_projects(

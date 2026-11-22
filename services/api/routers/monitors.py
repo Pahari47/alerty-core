@@ -7,6 +7,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from pydantic import ValidationError
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,6 +24,7 @@ from alertify.monitors import (
     ProjectNotFound,
     ScheduleError,
     SlugConflict,
+    alert_channels_by_monitor,
     channel_ids_by_monitor,
     clone_monitor,
     create_monitor,
@@ -30,8 +32,6 @@ from alertify.monitors import (
     get_monitor,
     get_monitor_by_reference,
     group_ids_by_monitor,
-    list_monitor_channel_ids,
-    list_monitor_group_ids,
     list_monitors,
     pause_monitor,
     replace_monitor_channels,
@@ -43,6 +43,7 @@ from alertify.monitors import (
 )
 from alertify.pings import PingNotFound, list_pings, record_ping
 from alertify.plans import PlanLimit
+from alertify.projects import project_names
 from services.api.deps import get_session
 from services.api.limits import limit_read, limit_test, limit_write
 from services.api.monitor_schemas import (
@@ -131,23 +132,14 @@ async def list_monitors_route(
         )
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
-    channel_ids = await channel_ids_by_monitor(session, monitors)
-    group_ids = await group_ids_by_monitor(session, monitors)
-    links = await links_for_monitors(session, monitors)
-    running = await running_by_monitor(session, context.workspace.id, monitors, now)
-    ping_key = context.workspace.ping_key
-    return [
-        to_monitor_response(
-            monitor,
-            channel_ids[monitor.id],
-            group_ids[monitor.id],
-            links[monitor.id],
-            running[monitor.id],
-            ping_key,
-            reveal_secrets=context.is_write,
-        )
-        for monitor in monitors
-    ]
+    return await _monitor_responses(
+        session,
+        context.workspace.id,
+        monitors,
+        now,
+        reveal_secrets=context.is_write,
+        ping_key=context.workspace.ping_key,
+    )
 
 
 @router.get("/{monitor_id}/pings", response_model=list[PingResponse])
@@ -430,18 +422,74 @@ async def _monitor_response(
     *,
     reveal_secrets: bool,
 ) -> MonitorResponse:
-    channel_ids = await list_monitor_channel_ids(session, workspace_id, monitor.id)
-    group_ids = await list_monitor_group_ids(session, workspace_id, monitor.id)
-    links = await links_for_monitors(session, [monitor])
-    running = await running_by_monitor(session, workspace_id, [monitor], now)
-    return to_monitor_response(
-        monitor,
-        channel_ids,
-        group_ids,
-        links[monitor.id],
-        running[monitor.id],
-        await _workspace_ping_key(session, workspace_id),
+    responses = await _monitor_responses(
+        session,
+        workspace_id,
+        [monitor],
+        now,
         reveal_secrets=reveal_secrets,
+        ping_key=await _workspace_ping_key(session, workspace_id),
+    )
+    return responses[0]
+
+
+async def _monitor_responses(
+    session: AsyncSession,
+    workspace_id: UUID,
+    monitors: list[Monitor],
+    now: datetime,
+    *,
+    reveal_secrets: bool,
+    ping_key: str | None,
+) -> list[MonitorResponse]:
+    """Build every monitor body from one read of each related set."""
+    await _refresh_expired(session, workspace_id, monitors)
+    channel_ids = await channel_ids_by_monitor(session, monitors)
+    group_ids = await group_ids_by_monitor(session, monitors)
+    links = await links_for_monitors(session, monitors)
+    running = await running_by_monitor(session, workspace_id, monitors, now)
+    names = await project_names(
+        session,
+        workspace_id,
+        [monitor.project_id for monitor in monitors if monitor.project_id is not None],
+    )
+    alert_channels = await alert_channels_by_monitor(session, workspace_id, monitors)
+    return [
+        to_monitor_response(
+            monitor,
+            channel_ids[monitor.id],
+            group_ids[monitor.id],
+            links[monitor.id],
+            running[monitor.id],
+            ping_key,
+            reveal_secrets=reveal_secrets,
+            project_name=names.get(monitor.project_id) if monitor.project_id is not None else None,
+            alert_channels=alert_channels[monitor.id],
+        )
+        for monitor in monitors
+    ]
+
+
+async def _refresh_expired(
+    session: AsyncSession,
+    workspace_id: UUID,
+    monitors: list[Monitor],
+) -> None:
+    """Load columns a flush expired, such as ``updated_at``, in one read.
+
+    ``onupdate`` leaves that column expired until the next select. A later
+    attribute read would try to load it outside the async greenlet.
+    """
+    expired = [monitor.id for monitor in monitors if sa_inspect(monitor).expired_attributes]
+    if not expired:
+        return
+    await session.scalars(
+        select(Monitor)
+        .where(
+            Monitor.workspace_id == workspace_id,
+            Monitor.id.in_(expired),
+        )
+        .execution_options(populate_existing=True)
     )
 
 
