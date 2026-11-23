@@ -2,7 +2,8 @@
 
 import asyncio
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from alertify.auth.errors import (
@@ -85,6 +86,7 @@ _GOOGLE_PASSWORD = "Sign in with your password to use this email"
 @router.post("/signup", status_code=201, response_model=SignupAccepted)
 async def signup_route(
     body: SignupRequest,
+    background_tasks: BackgroundTasks,
     _: None = Depends(limit_signup),
     session: AsyncSession = Depends(get_session),
 ) -> SignupAccepted:
@@ -98,7 +100,7 @@ async def signup_route(
     email = result.user.email
     code = result.code
     await session.commit()
-    await _send_quietly(send_signup_code_email(recipient=email, code=code))
+    _schedule_code_mail(background_tasks, recipient=email, code=code)
     return SignupAccepted(email=email)
 
 
@@ -120,14 +122,17 @@ async def otp_route(
 @router.post("/otp/resend", status_code=204)
 async def otp_resend_route(
     body: OtpResendRequest,
+    background_tasks: BackgroundTasks,
     _: None = Depends(limit_otp_resend),
     session: AsyncSession = Depends(get_session),
 ) -> Response:
     issued = await resend_email_code(session, body.email)
     await session.commit()
     if issued is not None:
-        await _send_quietly(
-            send_signup_code_email(recipient=issued.recipient, code=issued.code)
+        _schedule_code_mail(
+            background_tasks,
+            recipient=issued.recipient,
+            code=issued.code,
         )
     return Response(status_code=204)
 
@@ -136,19 +141,22 @@ async def otp_resend_route(
 async def login_route(
     body: LoginRequest,
     response: Response,
+    background_tasks: BackgroundTasks,
     _: None = Depends(limit_login),
     session: AsyncSession = Depends(get_session),
-) -> AuthResponse:
+) -> AuthResponse | JSONResponse:
     try:
         result = await login(session, body.email, body.password)
     except InvalidCredentials as exc:
         raise HTTPException(status_code=401, detail="Invalid email or password") from exc
     except EmailUnverified as exc:
-        code = exc.code
+        # Returned, not raised. An HTTPException response drops background tasks,
+        # so the new code would be committed and never mailed.
         recipient = exc.recipient
+        code = exc.code
         await session.commit()
-        await _send_quietly(send_signup_code_email(recipient=recipient, code=code))
-        raise HTTPException(status_code=403, detail=_CODE_REQUIRED) from None
+        _schedule_code_mail(background_tasks, recipient=recipient, code=code)
+        return JSONResponse(status_code=403, content={"detail": _CODE_REQUIRED})
     return await _commit_session(session, response, result)
 
 
@@ -311,6 +319,27 @@ async def _commit_session(
         ),
     )
     return body
+
+
+def _schedule_code_mail(
+    background_tasks: BackgroundTasks,
+    *,
+    recipient: str,
+    code: str,
+) -> None:
+    """Queue the code mail to run after the response is sent.
+
+    The caller commits the stored code first. A missing SMTP setup or a
+    failed send does not change that response and is not logged.
+    """
+    background_tasks.add_task(_send_code_quietly, recipient, code)
+
+
+async def _send_code_quietly(recipient: str, code: str) -> None:
+    try:
+        await send_signup_code_email(recipient=recipient, code=code)
+    except Exception:
+        return
 
 
 async def _send_quietly(send) -> None:
