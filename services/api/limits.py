@@ -18,7 +18,7 @@ from services.api.deps import (
     get_workspace_context,
     require_write,
 )
-from services.api.schemas import ForgotRequest, LoginRequest, SignupRequest
+from services.api.schemas import ForgotRequest, LoginRequest, OtpResendRequest, SignupRequest
 
 _DETAIL = "Too many requests"
 
@@ -36,6 +36,8 @@ class ApiLimiters:
     verify_ip: PingRateLimiter
     forgot_ip: PingRateLimiter
     forgot_email: PingRateLimiter
+    otp_resend_ip: PingRateLimiter
+    otp_resend_email: PingRateLimiter
     reset_ip: PingRateLimiter
     google_link_user: PingRateLimiter
     reads: PingRateLimiter
@@ -80,6 +82,8 @@ def production_limiters() -> ApiLimiters:
         verify_ip=_per_minute(30),
         forgot_ip=_per_hour(5),
         forgot_email=_per_hour(3),
+        otp_resend_ip=_per_hour(5),
+        otp_resend_email=_per_hour(3),
         reset_ip=_per_minute(10),
         google_link_user=_per_minute(10),
         reads=_per_minute(120, burst=300),
@@ -167,6 +171,16 @@ def limit_login(request: Request, body: LoginRequest) -> None:
         [
             (limiters.login_ip, client_ip(request)),
             (limiters.login_email, normalize_email(body.email)),
+        ]
+    )
+
+
+def limit_otp_resend(request: Request, body: OtpResendRequest) -> None:
+    limiters = _limiters(request)
+    _enforce(
+        [
+            (limiters.otp_resend_ip, client_ip(request)),
+            (limiters.otp_resend_email, normalize_email(body.email)),
         ]
     )
 

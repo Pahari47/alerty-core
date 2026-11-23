@@ -514,6 +514,15 @@ async def test_alert_channels_load_for_the_whole_list() -> None:
         await session.commit()
 
     async with session_factory() as session:
+        email = await session.scalar(
+            select(Channel).where(
+                Channel.workspace_id == workspace_id,
+                Channel.name == "Email",
+                Channel.type == "email",
+            )
+        )
+        assert email is not None
+        email_id = email.id
         monitors = [
             await session.get(Monitor, monitor_id)
             for monitor_id in (ops_monitor, billing_monitor, loose, custom, grouped)
@@ -539,15 +548,15 @@ async def test_alert_channels_load_for_the_whole_list() -> None:
     def _ids(monitor_id: uuid.UUID) -> list[uuid.UUID]:
         return [channel.id for channel in found[monitor_id]]
 
-    assert _ids(ops_monitor) == [mail, legacy, ops_chat]
-    assert _ids(billing_monitor) == [mail, legacy, billing_chat]
-    assert _ids(loose) == [mail, legacy]
+    assert _ids(ops_monitor) == [mail, legacy, ops_chat, email_id]
+    assert _ids(billing_monitor) == [mail, legacy, billing_chat, email_id]
+    assert _ids(loose) == [mail, legacy, email_id]
     assert _ids(custom) == [quiet, ops_chat]
     assert found[custom][0].enabled is False
     assert found[custom][0].type == "telegram"
     assert found[custom][0].name == "Quiet"
     assert _ids(grouped) == [quiet, billing_chat]
-    assert sender == {mail, legacy, ops_chat}
+    assert sender == {mail, legacy, ops_chat, email_id}
     assert quiet not in sender
 
 

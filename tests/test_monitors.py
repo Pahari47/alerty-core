@@ -22,7 +22,7 @@ from alertify.db.session import session_factory
 from alertify.monitors import create_monitor, pause_monitor, resume_monitor, update_monitor
 from alertify.pings import PingRateLimiter, record_ping
 from services.ingest.main import app as ingest_app
-from tests.conftest import _open_client
+from tests.conftest import _open_client, confirm_signup
 from tests.test_plan_limits import _changed_plan
 
 UTC = timezone.utc
@@ -90,9 +90,7 @@ async def _signup(
         json={"name": name, "email": email, "password": _PASSWORD},
     )
     assert response.status_code == 201
-    body = response.json()
-    assert isinstance(body, dict)
-    return body
+    return await confirm_signup(client, email)
 
 
 async def _count(model: type) -> int:
@@ -281,8 +279,16 @@ async def test_create_interval_monitor(client: AsyncClient) -> None:
     assert isinstance(left["project_id"], str)
     assert left["project_name"] == "Default"
     assert right["project_name"] == "Default"
-    assert left["alert_channels"] == []
-    assert right["alert_channels"] == []
+    account_channels = (await client.get("/v1/channels")).json()
+    assert [row["name"] for row in account_channels] == ["Email"]
+    signup_email = {
+        "id": account_channels[0]["id"],
+        "name": "Email",
+        "type": "email",
+        "enabled": True,
+    }
+    assert left["alert_channels"] == [signup_email]
+    assert right["alert_channels"] == [signup_email]
     assert left["tags"] == ["prod", "nightly-job"]
     assert left["grace_period_seconds"] == 300
     assert left["schedule"] == {"type": "interval", "every": 30, "unit": "minutes"}
@@ -1017,9 +1023,12 @@ async def test_empty_channel_list_is_stored(client: AsyncClient) -> None:
     assert fetched.json()["channels_customized"] is True
     assert fetched.json()["channel_ids"] == []
     still = await client.get("/v1/channels")
-    assert [item["id"] for item in still.json()] == [channel_id]
+    assert [item["name"] for item in still.json()] == ["Slack", "Email"]
+    assert still.json()[0]["id"] == channel_id
     assert still.json()[0]["enabled"] is True
     assert still.json()[0]["config"] == _SLACK
+    assert still.json()[1]["config"] == {"to": "ada@example.com"}
+    assert still.json()[1]["enabled"] is True
 
 
 async def test_bad_channel_ids_leave_the_set_unchanged(client: AsyncClient) -> None:
@@ -1068,7 +1077,8 @@ async def test_bad_channel_ids_leave_the_set_unchanged(client: AsyncClient) -> N
         assert fetched.json()["channel_ids"] == [own_id]
     assert await _events(uuid.UUID(monitor_id)) == []
     listed = await client.get("/v1/channels")
-    assert [item["id"] for item in listed.json()] == [own_id]
+    assert [item["name"] for item in listed.json()] == ["Own", "Email"]
+    assert listed.json()[0]["id"] == own_id
 
 
 async def test_replace_channels_for_another_workspace_is_not_found(client: AsyncClient) -> None:
@@ -2227,11 +2237,16 @@ async def test_list_adds_project_name_and_the_table_channel_set(client: AsyncCli
         _alert_channel(legacy, "Legacy", "telegram", enabled=True),
         _alert_channel(blank, "Blank", "telegram", enabled=True),
     ]
-    ops_default = [*shared, _alert_channel(ops_chat, "Ops chat", "telegram", enabled=True)]
-    billing_default = [*shared, _alert_channel(billing_chat, "Billing chat", "telegram", enabled=True)]
     quiet_row = _alert_channel(quiet, "Quiet", "slack", enabled=False)
     ops_chat_row = _alert_channel(ops_chat, "Ops chat", "telegram", enabled=True)
     billing_row = _alert_channel(billing_chat, "Billing chat", "telegram", enabled=True)
+    account_email = next(
+        row["id"] for row in (await client.get("/v1/channels")).json() if row["name"] == "Email"
+    )
+    email_row = _alert_channel(account_email, "Email", "email", enabled=True)
+    ops_default = [*shared, ops_chat_row, email_row]
+    billing_default = [*shared, billing_row, email_row]
+    loose_default = [*shared, email_row]
 
     listed = await client.get("/v1/monitors")
     assert listed.status_code == 200
@@ -2245,7 +2260,7 @@ async def test_list_adds_project_name_and_the_table_channel_set(client: AsyncCli
     assert by_name["Empty group"]["alert_channels"] == ops_default
     assert by_name["Loose job"]["project_id"] is None
     assert by_name["Loose job"]["project_name"] is None
-    assert by_name["Loose job"]["alert_channels"] == shared
+    assert by_name["Loose job"]["alert_channels"] == loose_default
     dumped = json.dumps([row["alert_channels"] for row in listed.json()])
     assert legacy_token not in dumped
     assert _SLACK["webhook_url"] not in dumped
@@ -2313,7 +2328,7 @@ async def test_list_adds_project_name_and_the_table_channel_set(client: AsyncCli
     assert after["Empty group"]["project_name"] == "Ops West"
     assert after["Empty group"]["alert_channels"] == []
     assert after["Loose job"]["project_name"] is None
-    assert after["Loose job"]["alert_channels"] == shared
+    assert after["Loose job"]["alert_channels"] == loose_default
     fetched = await client.get(f"/v1/monitors/{ids['Grouped job']}")
     assert fetched.json()["project_name"] == after["Grouped job"]["project_name"]
     assert fetched.json()["alert_channels"] == after["Grouped job"]["alert_channels"]

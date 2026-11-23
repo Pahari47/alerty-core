@@ -12,6 +12,7 @@ import pytest
 from sqlalchemy import func, select
 
 from alertify.auth.service import signup
+from tests.conftest import disable_default_email_channel
 from alertify.channels import delete_channel
 from alertify.config import settings
 from alertify.db.models.delivery import Channel, Event, Notification, NotificationAttempt
@@ -328,6 +329,7 @@ async def test_deliver_one_fills_project_url_and_recovery_duration(
     monkeypatch.setattr(settings, "frontend_origin", "https://alerty.in/")
     async with session_factory() as session:
         created = await signup(session, "Ada", "facts-alert@example.com", _PASSWORD)
+        await disable_default_email_channel(session, created.workspace.id)
         other = await signup(session, "Bea", "facts-other@example.com", _PASSWORD)
         project = await create_project(session, created.workspace.id, "Client A")
         foreign = await create_project(session, other.workspace.id, "Elsewhere")
@@ -760,6 +762,7 @@ async def _down(
 ) -> dict[str, Any]:
     async with session_factory() as session:
         created = await signup(session, "Ada", email, _PASSWORD)
+        await disable_default_email_channel(session, created.workspace.id)
         monitor = await create_monitor(
             session,
             created.workspace.id,
@@ -1178,6 +1181,7 @@ async def test_disabled_or_missing_channels_process_the_event() -> None:
 async def test_staying_down_alerts_once_and_recovery_alerts_again() -> None:
     async with session_factory() as session:
         created = await signup(session, "Ada", "stay-down@example.com", _PASSWORD)
+        await disable_default_email_channel(session, created.workspace.id)
         monitor = await create_monitor(
             session,
             created.workspace.id,
@@ -1584,6 +1588,7 @@ async def test_description_alert_text_follows_the_stored_runbook(
     with caplog.at_level(logging.DEBUG):
         async with session_factory() as session:
             plain_account = await signup(session, "Ada", "plain-alert@example.com", _PASSWORD)
+            await disable_default_email_channel(session, plain_account.workspace.id)
             plain = await create_monitor(
                 session,
                 plain_account.workspace.id,
@@ -1617,6 +1622,7 @@ async def test_description_alert_text_follows_the_stored_runbook(
 
         async with session_factory() as session:
             created = await signup(session, "Ada", "runbook-alert@example.com", _PASSWORD)
+            await disable_default_email_channel(session, created.workspace.id)
             monitor = await create_monitor(
                 session,
                 created.workspace.id,

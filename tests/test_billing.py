@@ -29,7 +29,7 @@ from alertify.db.models.plan import Plan
 from alertify.db.session import engine, session_factory
 from services.api.deps import get_dodo_client
 from services.api.main import app
-from tests.conftest import _open_client, _run_alembic
+from tests.conftest import _open_client, _run_alembic, confirm_signup
 
 UTC = timezone.utc
 _PASSWORD = "correct-horse"
@@ -182,7 +182,10 @@ async def _signup(client: AsyncClient, email: str = "ada@example.com") -> uuid.U
         json={"name": "Ada", "email": email, "password": _PASSWORD},
     )
     assert response.status_code == 201
-    return uuid.UUID(response.json()["workspace"]["id"])
+    confirmed = await confirm_signup(client, email)
+    workspace = confirmed["workspace"]
+    assert isinstance(workspace, dict)
+    return uuid.UUID(str(workspace["id"]))
 
 
 async def _post_webhook(

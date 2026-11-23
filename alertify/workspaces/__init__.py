@@ -41,8 +41,10 @@ async def create_owner_workspace(
 ) -> tuple[Workspace, WorkspaceMember]:
     """Create a workspace on the default plan and an owner membership.
 
-    Fails when no default plan exists, instead of inserting a workspace
-    without a plan.
+    Also creates the Default project and one enabled email channel aimed
+    at the account address. Fails when no default plan exists, instead of
+    inserting a workspace without a plan. An existing workspace is left
+    alone. This function flushes and does not commit.
     """
     plan_id = await default_plan_id(session)
     workspace_id = uuid.uuid4()
@@ -64,6 +66,19 @@ async def create_owner_workspace(
     from alertify.projects import create_project
 
     await create_project(session, workspace.id, _DEFAULT_PROJECT_NAME)
+    # Imported here so channels can stay free of a workspaces import.
+    from alertify.channels import create_channel
+    from alertify.db.models.enums import AlertMode, ChannelType
+
+    await create_channel(
+        session,
+        workspace.id,
+        name="Email",
+        type=ChannelType.EMAIL.value,
+        config={"to": user.email},
+        enabled=True,
+        alert_mode=AlertMode.DOWN_AND_RECOVERY.value,
+    )
     return workspace, membership
 
 

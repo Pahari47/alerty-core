@@ -17,7 +17,7 @@ from alertify.db.session import session_factory
 from alertify.notifications import DeliveryError
 from services.api.main import app
 from services.api.routers.channels import get_test_sender
-from tests.conftest import _open_client
+from tests.conftest import _open_client, confirm_signup
 
 UTC = timezone.utc
 _PASSWORD = "correct-horse"
@@ -61,6 +61,7 @@ async def _signup(
         json={"name": name, "email": email, "password": _PASSWORD},
     )
     assert response.status_code == 201
+    await confirm_signup(client, email)
 
 
 async def _count(model: type) -> int:
@@ -194,7 +195,7 @@ async def test_create_each_channel_type_and_reject_invalid_config(client: AsyncC
     )
     assert missing.status_code == 422
     assert bad_flag.status_code == 422
-    assert await _count(Channel) == 0
+    assert await _count(Channel) == 1
 
     specs = [
         (
@@ -268,7 +269,10 @@ async def test_create_each_channel_type_and_reject_invalid_config(client: AsyncC
         )
     listed = await client.get("/v1/channels")
     assert listed.status_code == 200
-    assert [row["id"] for row in listed.json()] == list(reversed(created_ids))
+    rows = listed.json()
+    assert rows[0]["name"] == "Email"
+    assert rows[0]["enabled"] is True
+    assert [row["id"] for row in rows[1:]] == list(reversed(created_ids))
 
 
 async def test_list_patch_and_delete(client: AsyncClient) -> None:
@@ -310,9 +314,12 @@ async def test_list_patch_and_delete(client: AsyncClient) -> None:
 
     deleted = await client.delete(path)
     assert deleted.status_code == 204
-    assert (await client.get("/v1/channels")).json() == []
+    remaining = (await client.get("/v1/channels")).json()
+    assert [row["name"] for row in remaining] == ["Email"]
+    assert remaining[0]["config"] == {"to": "ada@example.com"}
+    assert remaining[0]["enabled"] is True
     assert await _load(uuid.UUID(channel_id)) is None
-    assert await _count(Channel) == 0
+    assert await _count(Channel) == 1
 
 
 async def test_type_cannot_change(client: AsyncClient) -> None:
@@ -359,8 +366,11 @@ async def test_other_workspace_channel_is_not_found(client: AsyncClient) -> None
             assert response.status_code == 404
             assert response.json() == {"detail": "Channel not found"}
         still = await other.get("/v1/channels")
-        assert [row["name"] for row in still.json()] == ["Theirs"]
-        assert (await client.get("/v1/channels")).json() == []
+        assert [row["name"] for row in still.json()] == ["Theirs", "Email"]
+        assert still.json()[1]["config"] == {"to": "bea@example.com"}
+        own = (await client.get("/v1/channels")).json()
+        assert [row["name"] for row in own] == ["Email"]
+        assert own[0]["config"] == {"to": "ada@example.com"}
 
 
 async def test_test_alert_calls_the_injected_sender(client: AsyncClient) -> None:
@@ -604,7 +614,11 @@ async def test_alert_mode_defaults_and_patch_rejects_invalid(client: AsyncClient
     listed = await client.get("/v1/channels")
     assert listed.status_code == 200
     by_name = {row["name"]: row["alert_mode"] for row in listed.json()}
-    assert by_name == {"Quiet": _DOWN_ONLY, "On call": _DOWN_ONLY}
+    assert by_name == {
+        "Quiet": _DOWN_ONLY,
+        "On call": _DOWN_ONLY,
+        "Email": _DOWN_AND_RECOVERY,
+    }
 
     key = await client.post("/v1/api-keys", json={"name": "Reader", "access": "read"})
     assert key.status_code == 201

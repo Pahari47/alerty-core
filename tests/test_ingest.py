@@ -24,6 +24,7 @@ from alertify.monitors import create_monitor
 from alertify.notifications import deliver_one, enqueue_one, send
 from alertify.pings import PingRateLimiter
 from services.ingest.main import app as ingest_app
+from tests.conftest import confirm_signup, disable_default_email_channel
 
 UTC = timezone.utc
 _PASSWORD = "correct-horse"
@@ -432,6 +433,7 @@ async def test_log_ping_is_listed_and_leaves_state(
         json={"name": "Ada", "email": "log-list@example.com", "password": _PASSWORD},
     )
     assert signed.status_code == 201
+    await confirm_signup(client, "log-list@example.com")
     created = await client.post("/v1/monitors", json={
         "name": "Nightly backup",
         "grace_period_seconds": 300,
@@ -534,6 +536,7 @@ async def test_fail_body_is_stored_and_sent_without_being_logged(
         monitor = await session.get(Monitor, monitor_id)
         assert monitor is not None
         workspace_id = monitor.workspace_id
+        await disable_default_email_channel(session, workspace_id)
         for name, channel_type, config in (
             ("Mail", "email", {"to": "ada@example.com"}),
             ("Slack", "slack", {"webhook_url": _SLACK_URL}),
@@ -833,6 +836,7 @@ async def test_exit_code_zero_marks_up_and_moves_the_deadline(
         json={"name": "Ada", "email": "exit-zero@example.com", "password": _PASSWORD},
     )
     assert signed.status_code == 201
+    await confirm_signup(client, "exit-zero@example.com")
     created = await client.post("/v1/monitors", json={
         "name": "Nightly backup",
         "grace_period_seconds": 300,
@@ -881,6 +885,7 @@ async def test_exit_code_fail_closes_the_running_label(
         json={"name": "Ada", "email": "exit-running@example.com", "password": _PASSWORD},
     )
     assert signed.status_code == 201
+    await confirm_signup(client, "exit-running@example.com")
     created = await client.post("/v1/monitors", json={
         "name": "Nightly backup",
         "grace_period_seconds": 300,
@@ -1337,6 +1342,7 @@ async def _open_account(client: AsyncClient, email: str) -> None:
         json={"name": "Ada", "email": email, "password": _PASSWORD},
     )
     assert response.status_code == 201
+    await confirm_signup(client, email)
 
 
 async def _ping_key(client: AsyncClient) -> str:

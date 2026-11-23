@@ -23,7 +23,7 @@ from alertify.monitors import create_monitor
 from alertify.projects import create_project
 from alertify.reminders.format import render_reminder
 from services.worker.main import run_once, run_reminder_pass
-from tests.conftest import _open_client
+from tests.conftest import _open_client, confirm_signup
 
 UTC = timezone.utc
 _PASSWORD = "correct-horse"
@@ -95,7 +95,7 @@ async def _signup_client(
         json={"name": name, "email": email, "password": _PASSWORD},
     )
     assert response.status_code == 201
-    return response.json()
+    return await confirm_signup(client, email)
 
 
 async def _state(workspace_id: uuid.UUID) -> dict[str, object]:
@@ -477,7 +477,7 @@ async def test_hourly_waits_until_the_outage_is_an_hour_old(smtp: None) -> None:
     assert (await _state(workspace_id))["reminder_sent_at"] == due
     assert await _count(Event) == 0
     assert await _count(Notification) == 0
-    assert await _count(Channel) == 0
+    assert await _count(Channel) == 1
 
     assert await run_reminder_pass(due + timedelta(minutes=30), transport=transport) == 0
     assert len(transport.messages) == 1

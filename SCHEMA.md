@@ -87,6 +87,9 @@ erDiagram
         string google_sub UK "nullable"
         string picture_url "nullable"
         timestamptz email_verified_at "nullable"
+        string email_otp_hash "nullable"
+        timestamptz email_otp_expires_at "nullable"
+        int email_otp_attempts
         int session_version
         timestamptz created_at
         timestamptz updated_at

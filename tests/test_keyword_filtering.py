@@ -15,6 +15,7 @@ from alertify.db.session import session_factory
 from alertify.pings import PingRateLimiter
 from alertify.pings.keywords import classify_filtered_success
 from services.ingest.main import app as ingest_app
+from tests.conftest import confirm_signup
 
 _PASSWORD = "correct-horse"
 _INTERVAL = {"type": "interval", "every": 30, "unit": "minutes"}
@@ -105,6 +106,7 @@ async def _signup(client: AsyncClient, email: str) -> None:
         json={"name": "Ada", "email": email, "password": _PASSWORD},
     )
     assert response.status_code == 201
+    await confirm_signup(client, email)
 
 
 async def _open_monitor(client: AsyncClient, **overrides: object) -> dict[str, object]:

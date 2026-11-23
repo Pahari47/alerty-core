@@ -12,7 +12,7 @@ from alertify.db.models.enums import PingKind
 from alertify.db.models.monitoring import Ping
 from alertify.db.session import session_factory
 from alertify.pings import record_ping
-from tests.conftest import _open_client
+from tests.conftest import _open_client, confirm_signup
 
 UTC = timezone.utc
 _PASSWORD = "correct-horse"
@@ -42,6 +42,7 @@ async def _signup(
         json={"name": name, "email": email, "password": _PASSWORD},
     )
     assert response.status_code == 201
+    await confirm_signup(client, email)
 
 
 async def _record(token: str, entries: list[tuple[PingKind, datetime]]) -> None:

@@ -43,3 +43,23 @@ class GoogleEmailMismatch(AuthError):
 
 class InvalidAccountToken(AuthError):
     """An email verification or password reset token is invalid or expired."""
+
+
+class InvalidEmailCode(AuthError):
+    """The email code is unknown, wrong, expired, or already cleared."""
+
+
+class EmailUnverified(AuthError):
+    """The password matched an account that has not confirmed its email.
+
+    ``code`` is the newly issued value for the mailer. It is not part of the
+    exception text, and it is not logged.
+    """
+
+    def __init__(self, *, code: str, recipient: str) -> None:
+        super().__init__("Enter the code sent to your email")
+        self.code = code
+        self.recipient = recipient
+
+    def __repr__(self) -> str:
+        return "EmailUnverified()"

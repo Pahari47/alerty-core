@@ -16,6 +16,7 @@ from alertify.db.models.identity import Workspace
 from alertify.db.models.monitoring import Monitor, Ping
 from alertify.db.models.plan import Plan
 from alertify.db.session import session_factory
+from tests.conftest import confirm_signup
 
 UTC = timezone.utc
 _PASSWORD = "correct-horse"
@@ -55,9 +56,7 @@ async def _signup(client: AsyncClient, *, email: str = "ada@example.com") -> dic
         json={"name": "Ada", "email": email, "password": _PASSWORD},
     )
     assert response.status_code == 201
-    body = response.json()
-    assert isinstance(body, dict)
-    return body
+    return await confirm_signup(client, email)
 
 
 async def _count(model: type) -> int:
@@ -176,7 +175,7 @@ async def test_channel_type_limit_follows_the_plan_row(client: AsyncClient) -> N
         rejected = await client.post("/v1/channels", json=_SLACK | {"name": "Other Slack"})
         assert rejected.status_code == 400
         assert rejected.json() == {"detail": "Plan does not allow slack channels."}
-        assert await _count(Channel) == 1
+        assert await _count(Channel) == 2
 
         email = await client.post("/v1/channels", json=_EMAIL)
         assert email.status_code == 201

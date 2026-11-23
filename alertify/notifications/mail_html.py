@@ -115,6 +115,18 @@ def render_reminder_html(
     return _document(preheader, "".join(parts))
 
 
+def render_code_html(
+    *,
+    heading: str,
+    sentence: str,
+    code: str,
+    preheader: str,
+) -> str:
+    """Account mail that shows a code. The code is escaped. There is no link."""
+    inner = _heading(heading) + _line(sentence) + _code_block(code)
+    return _document(preheader, inner)
+
+
 def render_link_html(
     *,
     heading: str,
@@ -170,6 +182,15 @@ def _subheading(text: str) -> str:
     return (
         f'<h2 style="margin:16px 0 8px;font-family:{_FONT};font-size:16px;line-height:22px;'
         f'font-weight:600;color:{_TEXT};">{escape(text)}</h2>'
+    )
+
+
+def _code_block(code: str) -> str:
+    return (
+        '<table role="presentation" cellpadding="0" cellspacing="0" style="margin:16px 0 0;">'
+        "<tr><td "
+        f'style="font-family:{_FONT};font-size:28px;line-height:36px;font-weight:600;'
+        f'letter-spacing:6px;color:{_TEXT};">{escape(code)}</td></tr></table>'
     )
 
 

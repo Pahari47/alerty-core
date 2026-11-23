@@ -50,6 +50,40 @@ class VerifyEmailRequest(BaseModel):
     token: str = Field(min_length=1, max_length=4000)
 
 
+class OtpConfirmRequest(BaseModel):
+    email: str = Field(max_length=320)
+    code: str
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def normalize_email(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
+    @field_validator("code", mode="before")
+    @classmethod
+    def six_digits(cls, value: object) -> object:
+        if isinstance(value, str) and len(value) == 6 and value.isdigit():
+            return value
+        raise ValueError("Code must be 6 digits")
+
+
+class OtpResendRequest(BaseModel):
+    email: str = Field(max_length=320)
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def normalize_email(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
+
+class SignupAccepted(BaseModel):
+    email: str
+
+
 class ForgotRequest(BaseModel):
     email: str = Field(max_length=320)
 

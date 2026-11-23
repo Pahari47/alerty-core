@@ -23,6 +23,7 @@ from alertify.monitors.status import mark_monitor_down
 from alertify.notifications import deliver_one, enqueue_one, send
 from alertify.notifications.errors import DeliveryError
 from alertify.notifications.message import AlertMessage
+from tests.conftest import confirm_signup, disable_default_email_channel
 
 UTC = timezone.utc
 _PASSWORD = "correct-horse"
@@ -131,9 +132,7 @@ async def _signup(client: AsyncClient, *, email: str) -> dict[str, object]:
         json={"name": "Ada", "email": email, "password": _PASSWORD},
     )
     assert response.status_code == 201
-    body = response.json()
-    assert isinstance(body, dict)
-    return body
+    return await confirm_signup(client, email)
 
 
 async def _set_plan(workspace_id: uuid.UUID, plan_id: uuid.UUID) -> None:
@@ -270,6 +269,7 @@ async def test_notify_false_fails_the_notification_on_the_first_attempt(
 
     async with session_factory() as session:
         created = await signup(session, "Ada", "apprise-fail@example.com", _PASSWORD)
+        await disable_default_email_channel(session, created.workspace.id)
         monitor = await create_monitor(
             session,
             created.workspace.id,

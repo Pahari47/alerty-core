@@ -17,7 +17,7 @@ from alertify.db.models.identity import ApiKey, Workspace
 from alertify.db.models.monitoring import ChannelGroup, Monitor, Project
 from alertify.db.session import session_factory
 from alertify.pings import record_ping
-from tests.conftest import _open_client
+from tests.conftest import _open_client, confirm_signup
 
 UTC = timezone.utc
 _PASSWORD = "correct-horse"
@@ -87,9 +87,7 @@ async def _signup(client: AsyncClient) -> dict[str, object]:
         json={"name": "Ada", "email": "ada@example.com", "password": _PASSWORD},
     )
     assert response.status_code == 201
-    body = response.json()
-    assert isinstance(body, dict)
-    return body
+    return await confirm_signup(client, "ada@example.com")
 
 
 async def _count(model: type) -> int:
@@ -222,8 +220,17 @@ async def test_read_only_key_lists_monitors_and_incidents_without_ping_url(
             "type": "email",
             "enabled": True,
         }
-        assert nightly["alert_channels"] == [mail]
-        assert plain["alert_channels"] == [mail]
+        account_email = next(
+            row for row in (await client.get("/v1/channels")).json() if row["name"] == "Email"
+        )
+        signup_email = {
+            "id": account_email["id"],
+            "name": "Email",
+            "type": "email",
+            "enabled": True,
+        }
+        assert nightly["alert_channels"] == [signup_email, mail]
+        assert plain["alert_channels"] == [signup_email, mail]
         assert "ada@example.com" not in monitors.text
         _assert_no_ping(monitors.text, ping_token, ping_url, slug_ping_url, ping_key)
 

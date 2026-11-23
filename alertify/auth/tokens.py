@@ -24,7 +24,7 @@ _ALGORITHM = "HS256"
 _EMAIL_VERIFY = "email-verify"
 _PASSWORD_RESET = "password-reset"
 _EMAIL_VERIFY_TTL = 24 * 60 * 60
-_PASSWORD_RESET_TTL = 60 * 60
+_PASSWORD_RESET_TTL = 900
 _MAX_TOKEN_LENGTH = 4000
 _MAX_NONCE_LENGTH = 128
 _URLSAFE = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
@@ -132,7 +132,7 @@ def issue_password_reset_token(
     now: datetime | None = None,
     ttl_seconds: int = _PASSWORD_RESET_TTL,
 ) -> str:
-    """Url-safe password reset token. It expires in 1 hour.
+    """Url-safe password reset token. It expires in 15 minutes.
 
     Reading it does not spend the nonce. The caller records the nonce when
     the password change commits.

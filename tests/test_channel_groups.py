@@ -19,7 +19,7 @@ from alertify.db.models.monitoring import (
 from alertify.db.session import session_factory
 from alertify.monitors.status import mark_monitor_down, mark_succeeded
 from alertify.notifications import enqueue_one
-from tests.conftest import _open_client
+from tests.conftest import _open_client, confirm_signup
 
 UTC = timezone.utc
 _PASSWORD = "correct-horse"
@@ -54,6 +54,7 @@ async def _signup(
         json={"name": name, "email": email, "password": _PASSWORD},
     )
     assert response.status_code == 201
+    await confirm_signup(client, email)
 
 
 async def _count(model: type) -> int:
@@ -743,7 +744,8 @@ async def test_delete_group_keeps_channels_and_the_explicit_set(client: AsyncCli
     assert fetched.json()["group_ids"] == []
     assert fetched.json()["channels_customized"] is True
     channels = await client.get("/v1/channels")
-    assert {row["id"] for row in channels.json()} == {email_id, slack_id}
+    default_email = next(row["id"] for row in channels.json() if row["name"] == "Email")
+    assert {row["id"] for row in channels.json()} == {email_id, slack_id, default_email}
 
     await _mark_down(monitor_id, _NOW)
     event_id, event_monitor = await _enqueue(_NOW)

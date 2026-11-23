@@ -18,7 +18,7 @@ from alertify.db.session import session_factory
 from alertify.monitors import create_monitor
 from alertify.pings import PingRateLimiter
 from services.ingest.main import app as ingest_app
-from tests.conftest import _open_client
+from tests.conftest import _open_client, confirm_signup
 
 UTC = timezone.utc
 
@@ -63,6 +63,7 @@ async def _signup(
         json={"name": name, "email": email, "password": _PASSWORD},
     )
     assert response.status_code == 201
+    await confirm_signup(client, email)
 
 
 async def _count(model: type) -> int:

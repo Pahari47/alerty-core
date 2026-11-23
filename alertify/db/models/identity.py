@@ -116,6 +116,14 @@ class User(Base):
             ")",
             name="picture_url_https",
         ),
+        CheckConstraint(
+            "email_otp_hash IS NULL OR email_otp_hash ~ '^[0-9a-f]{64}$'",
+            name="email_otp_hash_hmac",
+        ),
+        CheckConstraint(
+            "email_otp_attempts >= 0",
+            name="email_otp_attempts_non_negative",
+        ),
     )
 
     id: Mapped[uuid.UUID] = uuid_pk()
@@ -141,6 +149,23 @@ class User(Base):
         DateTime(timezone=True),
         nullable=True,
         comment="When the email address was verified. Null until then.",
+    )
+    email_otp_hash: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+        comment="HMAC-SHA256 hex of the current email code. The raw code is never stored.",
+    )
+    email_otp_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment="When the current email code expires. Null when no code is active.",
+    )
+    email_otp_attempts: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+        comment="Wrong tries for the current email code. The fifth clears it.",
     )
     session_version: Mapped[int] = mapped_column(
         Integer,

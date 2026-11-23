@@ -25,7 +25,7 @@ from alertify.db.session import session_factory
 from alertify.workspaces import workspace_name_for
 from services.api.deps import get_google_verifier
 from services.api.main import app
-from tests.conftest import _open_client
+from tests.conftest import _open_client, confirm_signup
 
 _PASSWORD = "correct-horse"
 
@@ -173,7 +173,28 @@ async def test_signup_stores_hash_creates_owner_workspace_and_cookie(
         json={"name": "  Ada  ", "email": "  Ada@Example.com  ", "password": _PASSWORD},
     )
     assert response.status_code == 201
-    body = response.json()
+    assert response.json() == {"email": "ada@example.com"}
+    assert "set-cookie" not in response.headers
+    assert _PASSWORD not in response.text
+    assert "123456" not in response.text
+    assert "password_hash" not in response.text
+    assert "google_sub" not in response.text
+
+    stored = await _user("ada@example.com")
+    assert stored is not None
+    assert stored.email_verified_at is None
+    assert stored.email_otp_hash is not None
+    assert stored.email_otp_hash != "123456"
+    assert len(stored.email_otp_hash) == 64
+    assert stored.email_otp_expires_at is not None
+    assert stored.email_otp_attempts == 0
+
+    confirmed = await client.post(
+        "/v1/auth/otp",
+        json={"email": "ada@example.com", "code": "123456"},
+    )
+    assert confirmed.status_code == 200
+    body = confirmed.json()
     assert set(body) == {"user", "workspace"}
     assert set(body["user"]) == {"id", "email", "name", "picture_url"}
     assert body["user"]["picture_url"] is None
@@ -183,11 +204,10 @@ async def test_signup_stores_hash_creates_owner_workspace_and_cookie(
     assert body["workspace"]["name"] == "Ada's workspace"
     assert body["workspace"]["role"] == "owner"
     assert body["workspace"]["plan_name"] == "Free"
-    assert _PASSWORD not in response.text
-    assert "password_hash" not in response.text
-    assert "google_sub" not in response.text
+    assert _PASSWORD not in confirmed.text
+    assert "123456" not in confirmed.text
 
-    token = _assert_session_cookie(response, secure=False)
+    token = _assert_session_cookie(confirmed, secure=False)
     payload = jwt.decode(token, settings.auth_secret, algorithms=["HS256"])
     assert set(payload) == {"sub", "ver", "iat", "exp"}
     assert payload["sub"] == body["user"]["id"]
@@ -216,6 +236,21 @@ async def test_signup_stores_hash_creates_owner_workspace_and_cookie(
     assert "ping_key" not in projects.json()[0]
     assert isinstance(projects.json()[0]["badge_token"], str)
     assert isinstance(projects.json()[0]["badge_url"], str)
+    channels = await client.get("/v1/channels")
+    assert channels.status_code == 200
+    assert len(channels.json()) == 1
+    channel = channels.json()[0]
+    assert channel["name"] == "Email"
+    assert channel["type"] == "email"
+    assert channel["enabled"] is True
+    assert channel["config"] == {"to": "ada@example.com"}
+    assert channel["alert_mode"] == "down_and_recovery"
+    verified = await _user("ada@example.com")
+    assert verified is not None
+    assert verified.email_verified_at is not None
+    assert verified.email_otp_hash is None
+    assert verified.email_otp_expires_at is None
+    assert verified.email_otp_attempts == 0
 
 
 async def test_duplicate_signup_is_conflict_and_does_not_create_a_workspace(
@@ -258,10 +293,15 @@ async def test_long_name_workspace_fits_the_column(client: AsyncClient) -> None:
         json={"name": name, "email": "long@example.com", "password": _PASSWORD},
     )
     assert response.status_code == 201
-    body = response.json()
-    assert body["user"]["name"] == name
-    assert body["workspace"]["name"] == ("A" * 188) + "'s workspace"
-    assert len(body["workspace"]["name"]) == 200
+    assert response.json() == {"email": "long@example.com"}
+    confirmed = await confirm_signup(client, "long@example.com")
+    user = confirmed["user"]
+    workspace = confirmed["workspace"]
+    assert isinstance(user, dict)
+    assert isinstance(workspace, dict)
+    assert user["name"] == name
+    assert workspace["name"] == ("A" * 188) + "'s workspace"
+    assert len(str(workspace["name"])) == 200
 
 
 async def test_login_success_and_uniform_failures(client: AsyncClient) -> None:
@@ -270,7 +310,7 @@ async def test_login_success_and_uniform_failures(client: AsyncClient) -> None:
         json={"name": "Ada", "email": "ada@example.com", "password": _PASSWORD},
     )
     assert signup_response.status_code == 201
-    created = signup_response.json()
+    created = await confirm_signup(client, "ada@example.com")
 
     async with _open_client() as logging_in:
         success = await logging_in.post(
@@ -357,6 +397,14 @@ async def test_google_new_user_then_same_sub_does_not_create_another_workspace(
     assert [row["name"] for row in projects.json()] == ["Default"]
     assert "ping_key" not in projects.json()[0]
     assert isinstance(projects.json()[0]["badge_token"], str)
+    channels = await client.get("/v1/channels")
+    assert channels.status_code == 200
+    assert len(channels.json()) == 1
+    assert channels.json()[0]["name"] == "Email"
+    assert channels.json()[0]["type"] == "email"
+    assert channels.json()[0]["enabled"] is True
+    assert channels.json()[0]["config"] == {"to": "pat.doe@example.com"}
+    assert channels.json()[0]["alert_mode"] == "down_and_recovery"
 
     google_identities["again"] = GoogleClaims(
         sub="sub-pat",
@@ -375,6 +423,7 @@ async def test_google_new_user_then_same_sub_does_not_create_another_workspace(
     assert second.json()["workspace"]["id"] == body["workspace"]["id"]
     assert await _counts() == {"users": 1, "workspaces": 1, "memberships": 1}
     assert [row["name"] for row in (await client.get("/v1/projects")).json()] == ["Default"]
+    assert len((await client.get("/v1/channels")).json()) == 1
 
 
 async def test_google_links_existing_email_and_rejects_a_different_sub(
@@ -386,9 +435,12 @@ async def test_google_links_existing_email_and_rejects_a_different_sub(
         json={"name": "Ada Lovelace", "email": "ada@example.com", "password": _PASSWORD},
     )
     assert signup_response.status_code == 201
-    created = signup_response.json()
+    assert signup_response.json() == {"email": "ada@example.com"}
+    assert "set-cookie" not in signup_response.headers
     before = await _counts()
-    assert [row["name"] for row in (await client.get("/v1/projects")).json()] == ["Default"]
+    created_user = await _user("ada@example.com")
+    assert created_user is not None
+    assert created_user.email_verified_at is None
 
     google_identities["link"] = GoogleClaims(
         sub="sub-ada",
@@ -398,9 +450,9 @@ async def test_google_links_existing_email_and_rejects_a_different_sub(
     )
     linked = await client.post("/v1/auth/google", json={"credential": "link"})
     assert linked.status_code == 200
-    assert linked.json()["user"]["id"] == created["user"]["id"]
+    assert linked.json()["user"]["id"] == str(created_user.id)
     assert linked.json()["user"]["name"] == "Ada Lovelace"
-    assert linked.json()["workspace"]["id"] == created["workspace"]["id"]
+    assert linked.json()["workspace"]["name"] == "Ada Lovelace's workspace"
     assert await _counts() == before
     user = await _user("ada@example.com")
     assert user is not None
@@ -459,11 +511,11 @@ async def test_google_rejects_unverified_email_bad_token_and_missing_config(
 
 
 async def test_logout_then_me_is_unauthenticated(client: AsyncClient) -> None:
-    signup_response = await client.post(
+    await client.post(
         "/v1/auth/signup",
         json={"name": "Ada", "email": "ada@example.com", "password": _PASSWORD},
     )
-    assert signup_response.status_code == 201
+    await confirm_signup(client, "ada@example.com")
     logout = await client.post("/v1/auth/logout")
     assert logout.status_code == 204
     assert logout.content == b""
@@ -493,11 +545,14 @@ async def test_me_without_a_cookie_is_unauthenticated() -> None:
 
 
 async def test_me_rejects_invalid_expired_and_deleted_user(client: AsyncClient) -> None:
-    signup_response = await client.post(
+    await client.post(
         "/v1/auth/signup",
         json={"name": "Ada", "email": "ada@example.com", "password": _PASSWORD},
     )
-    user_id = uuid.UUID(signup_response.json()["user"]["id"])
+    confirmed = await confirm_signup(client, "ada@example.com")
+    confirmed_user = confirmed["user"]
+    assert isinstance(confirmed_user, dict)
+    user_id = uuid.UUID(str(confirmed_user["id"]))
 
     async with _open_client() as anonymous:
         anonymous.cookies.set(settings.auth_cookie_name, "not-a-jwt")
@@ -536,7 +591,13 @@ async def test_cookie_is_secure_outside_development(
         json={"name": "Ada", "email": "ada@example.com", "password": _PASSWORD},
     )
     assert response.status_code == 201
-    _assert_session_cookie(response, secure=True)
+    assert "set-cookie" not in response.headers
+    confirmed = await client.post(
+        "/v1/auth/otp",
+        json={"email": "ada@example.com", "code": "123456"},
+    )
+    assert confirmed.status_code == 200
+    _assert_session_cookie(confirmed, secure=True)
 
 
 async def test_load_prefers_owner_then_oldest_membership() -> None:

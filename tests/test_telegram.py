@@ -36,7 +36,7 @@ from alertify.telegram.token import read_connect_token, sign_connect_token
 from alertify.telegram.updates import accept_update, reply_message
 from services.api.deps import get_telegram_client
 from services.api.main import app
-from tests.conftest import _open_client
+from tests.conftest import _open_client, confirm_signup
 
 UTC = timezone.utc
 _PASSWORD = "correct-horse"
@@ -197,6 +197,7 @@ async def _signup(client: AsyncClient, email: str = "ada@example.com") -> None:
         json={"name": "Ada", "email": email, "password": _PASSWORD},
     )
     assert response.status_code == 201
+    await confirm_signup(client, email)
 
 
 async def _count_channels() -> int:
@@ -456,7 +457,7 @@ async def test_bot_username_and_pending_chat_require_a_session(
     pending = await client.get("/v1/telegram/pending", params={"token": expired})
     assert pending.status_code == 400
     assert pending.json() == {"detail": "This Telegram link has expired."}
-    assert await _count_channels() == 0
+    assert await _count_channels() == 1
 
 
 async def test_connect_adds_the_chat_to_one_project(
@@ -561,7 +562,7 @@ async def test_connect_adds_the_chat_to_one_project(
     )
     assert foreign.status_code == 400
     assert foreign.json() == {"detail": "Project is not in this workspace."}
-    assert await _count_channels() == before
+    assert await _count_channels() == before + 1
 
     blank = await client.post(
         "/v1/telegram/connect",
@@ -569,7 +570,7 @@ async def test_connect_adds_the_chat_to_one_project(
     )
     assert blank.status_code == 400
     assert blank.json() == {"detail": "Name must be between 1 and 200 characters."}
-    assert await _count_channels() == before
+    assert await _count_channels() == before + 1
 
     async with _changed_plan(allowed_channels=_WITHOUT_TELEGRAM):
         limited = await client.post(
@@ -578,7 +579,7 @@ async def test_connect_adds_the_chat_to_one_project(
         )
     assert limited.status_code == 400
     assert limited.json() == {"detail": "Plan does not allow telegram channels."}
-    assert await _count_channels() == before
+    assert await _count_channels() == before + 1
 
     created = await client.post(
         "/v1/telegram/connect",
@@ -684,7 +685,7 @@ async def test_legacy_create_stores_only_the_token_and_chat(
     )
     assert both.status_code == 400
     assert both.json() == {"detail": "Invalid channel config"}
-    assert await _count_channels() == 1
+    assert await _count_channels() == 2
 
 
 async def test_connected_send_uses_the_process_token_and_topic(

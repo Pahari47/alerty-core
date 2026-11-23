@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import subprocess
 import time
+import uuid
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 
@@ -39,6 +40,7 @@ os.environ["SMTP_FROM"] = ""
 
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
+from sqlalchemy.ext.asyncio import AsyncSession
 
 if make_url(TEST_DATABASE_URL).database != _TEST_DATABASE_NAME:
     raise RuntimeError("Tests refuse to use a database other than alertify_test")
@@ -83,6 +85,15 @@ async def clean_database(migrate_test_database: None) -> AsyncIterator[None]:
 def _clear_dependency_overrides() -> Iterator[None]:
     yield
     app.dependency_overrides.clear()
+
+
+_SIGNUP_CODE = "123456"
+
+
+@pytest.fixture(autouse=True)
+def _fixed_email_code(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Password signup tests confirm this code. A test can replace the function."""
+    monkeypatch.setattr("alertify.auth.codes.generate_email_code", lambda: _SIGNUP_CODE)
 
 
 @pytest.fixture(autouse=True)
@@ -148,6 +159,45 @@ def _is_monitor_create(url: object) -> bool:
 
 def _open_client() -> AsyncClient:
     return _ApiClient(transport=ASGITransport(app=app), base_url="http://test")
+
+
+async def confirm_signup(client: AsyncClient, email: str) -> dict[str, object]:
+    """Confirm the fixed signup code and return the auth JSON.
+
+    The code is the one ``_fixed_email_code`` installs. It is not read from
+    the signup response.
+    """
+    response = await client.post(
+        "/v1/auth/otp",
+        json={"email": email, "code": _SIGNUP_CODE},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert isinstance(body, dict)
+    return body
+
+
+async def disable_default_email_channel(session: AsyncSession, workspace_id: uuid.UUID) -> None:
+    """Turn off the signup email channel so a test can own the alert set.
+
+    The channel stays in the workspace. Delivery tests that add their own
+    channels call this so the extra address is not part of the queue.
+    """
+    from sqlalchemy import select
+
+    from alertify.db.models.delivery import Channel
+
+    rows = (
+        await session.scalars(
+            select(Channel).where(
+                Channel.workspace_id == workspace_id,
+                Channel.name == "Email",
+                Channel.type == "email",
+            )
+        )
+    ).all()
+    for row in rows:
+        row.enabled = False
 
 
 def _ensure_postgres() -> None:

@@ -2,14 +2,16 @@
 
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import case, delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from alertify.auth import codes as email_codes
 from alertify.auth.errors import (
     EmailAlreadyExists,
+    EmailUnverified,
     GoogleAccountConflict,
     GoogleEmailMismatch,
     GoogleEmailNotVerified,
@@ -17,9 +19,11 @@ from alertify.auth.errors import (
     GoogleSignInFailed,
     InvalidAccountToken,
     InvalidCredentials,
+    InvalidEmailCode,
 )
 from alertify.auth.google import GoogleClaims
 from alertify.auth.passwords import hash_password, password_matches
+from alertify.config import settings
 from alertify.db.models.enums import ApiKeyAccess, MemberRole
 from alertify.db.models.identity import PasswordResetNonce, User, Workspace, WorkspaceMember
 from alertify.db.models.plan import Plan
@@ -31,6 +35,8 @@ _MAX_NAME_LENGTH = 200
 _MAX_PICTURE_URL = 2048
 _MAX_RESET_NONCE = 128
 _RESET_NONCE_UNIQUE = "uq_password_reset_nonces_nonce"
+_OTP_TTL = timedelta(minutes=15)
+_OTP_ATTEMPT_LIMIT = 5
 
 
 @dataclass(frozen=True)
@@ -45,6 +51,35 @@ class AuthContext:
     @property
     def is_write(self) -> bool:
         return self.access == ApiKeyAccess.WRITE.value
+
+
+class SignupResult:
+    """A new password account and the one-time code to email.
+
+    ``code`` is not stored and is not part of the repr. Attribute lookup
+    other than ``code`` is forwarded to the auth context.
+    """
+
+    def __init__(self, context: AuthContext, code: str) -> None:
+        self._context = context
+        self.code = code
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._context, name)
+
+    def __repr__(self) -> str:
+        return f"SignupResult(user_id={self._context.user.id})"
+
+
+@dataclass(frozen=True)
+class IssuedEmailCode:
+    """A code that should be mailed. The repr omits the code."""
+
+    recipient: str
+    code: str
+
+    def __repr__(self) -> str:
+        return "IssuedEmailCode()"
 
 
 def normalize_email(email: str) -> str:
@@ -76,8 +111,12 @@ async def signup(
     name: str,
     email: str,
     password: str,
-) -> AuthContext:
-    """Create a user, hash the password, and create their owner workspace."""
+) -> SignupResult:
+    """Create a user, hash the password, and create their owner workspace.
+
+    The returned code is the only copy of the raw value. The row stores
+    its HMAC. This function does not log the code and does not commit.
+    """
     cleaned_name = _require_name(name)
     cleaned_email = normalize_email(email)
     _require_password(password)
@@ -98,17 +137,33 @@ async def signup(
         raise
 
     workspace, membership = await create_owner_workspace(session, user)
-    return await _require_context(session, user, workspace, membership.role)
+    code = _assign_email_code(user)
+    await session.flush()
+    context = await _require_context(session, user, workspace, membership.role)
+    return SignupResult(context, code)
 
 
 async def login(session: AsyncSession, email: str, password: str) -> AuthContext:
-    """Return the user's context, or fail without saying which check missed."""
+    """Return the user's context, or fail without saying which check missed.
+
+    A right password on an unverified password account issues a new code
+    and raises ``EmailUnverified``. A wrong password does not issue a code.
+    """
     user = await _user_by_email(session, normalize_email(email))
     stored_hash = user.password_hash if user is not None else None
     # Always run the check. A missing user and a null hash both fail it.
     matches = password_matches(password, stored_hash)
     if user is None or not matches:
         raise InvalidCredentials
+    if user.email_verified_at is None:
+        locked = await session.get(User, user.id, with_for_update=True)
+        if locked is None:
+            raise InvalidCredentials
+        if locked.email_verified_at is not None:
+            return await _existing_context(session, locked)
+        code = _assign_email_code(locked)
+        await session.flush()
+        raise EmailUnverified(code=code, recipient=locked.email)
     return await _existing_context(session, user)
 
 
@@ -127,6 +182,7 @@ async def sign_in_with_google(session: AsyncSession, claims: GoogleClaims) -> Au
     if by_sub is not None:
         if by_sub.email_verified_at is None:
             by_sub.email_verified_at = now
+            _clear_email_code(by_sub)
         _remember_picture(by_sub, claims)
         await session.flush()
         return await _existing_context(session, by_sub)
@@ -144,6 +200,7 @@ async def sign_in_with_google(session: AsyncSession, claims: GoogleClaims) -> Au
             by_email.email_verified_at = now
             by_email.password_hash = None
             by_email.session_version = by_email.session_version + 1
+            _clear_email_code(by_email)
             try:
                 await session.flush()
             except IntegrityError as exc:
@@ -184,7 +241,58 @@ async def verify_email(session: AsyncSession, user_id: uuid.UUID) -> None:
         raise InvalidAccountToken
     if user.email_verified_at is None:
         user.email_verified_at = datetime.now(timezone.utc)
+        _clear_email_code(user)
         await session.flush()
+
+
+async def confirm_email_code(
+    session: AsyncSession,
+    email: str,
+    code: str,
+) -> AuthContext:
+    """Verify the address when the code matches, and clear it.
+
+    An unknown address, a wrong code, an expired code, and a cleared code
+    all raise ``InvalidEmailCode``. A wrong code on an open code increments
+    the count. The fifth wrong code clears the hash. This function does not
+    log the code and does not commit.
+    """
+    now = datetime.now(timezone.utc)
+    user = await session.scalar(
+        select(User).where(User.email == normalize_email(email)).with_for_update()
+    )
+    stored = user.email_otp_hash if user is not None else None
+    matched = email_codes.email_code_matches(stored, code, secret=settings.auth_secret)
+    if user is not None and _code_is_open(user, now) and matched:
+        user.email_verified_at = now
+        _clear_email_code(user)
+        await session.flush()
+        return await _existing_context(session, user)
+    if user is not None and _code_is_open(user, now):
+        user.email_otp_attempts = int(user.email_otp_attempts) + 1
+        if user.email_otp_attempts >= _OTP_ATTEMPT_LIMIT:
+            _clear_email_code(user)
+        await session.flush()
+    raise InvalidEmailCode
+
+
+async def resend_email_code(
+    session: AsyncSession,
+    email: str,
+) -> IssuedEmailCode | None:
+    """Replace the code on an unverified password account.
+
+    A verified account, an unknown address, and an account with no password
+    return None. The raw code is not logged. This function does not commit.
+    """
+    user = await session.scalar(
+        select(User).where(User.email == normalize_email(email)).with_for_update()
+    )
+    if user is None or user.password_hash is None or user.email_verified_at is not None:
+        return None
+    code = _assign_email_code(user)
+    await session.flush()
+    return IssuedEmailCode(recipient=user.email, code=code)
 
 
 async def user_by_email(session: AsyncSession, email: str) -> User | None:
@@ -212,6 +320,9 @@ async def reset_password(
         raise InvalidAccountToken
     await _spend_reset_nonce(session, user.id, nonce, expires_at)
     user.password_hash = hash_password(password)
+    if user.email_verified_at is None:
+        user.email_verified_at = datetime.now(timezone.utc)
+    _clear_email_code(user)
     user.session_version = user.session_version + 1
     await session.flush()
     return await _existing_context(session, user)
@@ -251,6 +362,7 @@ async def link_google(
         user.google_sub = sub
     if user.email_verified_at is None:
         user.email_verified_at = datetime.now(timezone.utc)
+        _clear_email_code(user)
     _remember_picture(user, claims)
     try:
         await session.flush()
@@ -392,6 +504,33 @@ async def _spend_reset_nonce(
         if _constraint_name(exc) == _RESET_NONCE_UNIQUE:
             raise InvalidAccountToken from None
         raise
+
+
+def _assign_email_code(user: User) -> str:
+    """Store a new HMAC, expiry, and a zeroed attempt count. Return the code."""
+    code = email_codes.generate_email_code()
+    user.email_otp_hash = email_codes.email_code_hmac(code, secret=settings.auth_secret)
+    user.email_otp_expires_at = datetime.now(timezone.utc) + _OTP_TTL
+    user.email_otp_attempts = 0
+    return code
+
+
+def _clear_email_code(user: User) -> None:
+    user.email_otp_hash = None
+    user.email_otp_expires_at = None
+    user.email_otp_attempts = 0
+
+
+def _code_is_open(user: User, now: datetime) -> bool:
+    """True when a stored code can still be tried."""
+    expires = user.email_otp_expires_at
+    if user.email_otp_hash is None or expires is None:
+        return False
+    if expires.tzinfo is None or expires.utcoffset() is None:
+        return False
+    if expires <= now:
+        return False
+    return int(user.email_otp_attempts) < _OTP_ATTEMPT_LIMIT
 
 
 def _require_name(name: str) -> str:

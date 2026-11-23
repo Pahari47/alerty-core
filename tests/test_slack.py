@@ -27,6 +27,7 @@ from alertify.slack.client import HttpxSlackClient, SlackHttpResult, open_client
 from alertify.slack.state import read_slack_state, sign_slack_state
 from services.api.deps import get_slack_client
 from services.api.main import app
+from tests.conftest import confirm_signup
 
 UTC = timezone.utc
 _PASSWORD = "correct-horse"
@@ -193,6 +194,7 @@ async def _signup(client: AsyncClient, *, email: str) -> None:
         json={"name": "Ada", "email": email, "password": _PASSWORD},
     )
     assert response.status_code == 201
+    await confirm_signup(client, email)
 
 
 async def _connect(client: AsyncClient) -> tuple[str, dict[str, list[str]]]:

@@ -9,13 +9,34 @@ from urllib.parse import quote
 
 from alertify.auth.tokens import issue_email_verify_token, issue_password_reset_token
 from alertify.config import settings
-from alertify.notifications.mail_html import render_link_html
+from alertify.notifications.mail_html import render_code_html, render_link_html
 from alertify.notifications.transport import default_transport
 
 
 def smtp_configured() -> bool:
     """True when the process has a host and a from-address."""
     return bool(settings.smtp_host.strip() and settings.smtp_from.strip())
+
+
+async def send_signup_code_email(*, recipient: str, code: str) -> None:
+    """Send the six-digit code. Does nothing when SMTP is not configured.
+
+    A transport error is raised to the caller. The code is not logged.
+    """
+    if not smtp_configured():
+        return
+    sentence = "Enter this code to verify your email. It stays valid for 15 minutes."
+    await _send(
+        recipient=recipient,
+        subject="Your Alerty code",
+        body=f"{sentence}\n\n{code}\n",
+        html=render_code_html(
+            heading="Your Alerty code",
+            sentence=sentence,
+            code=code,
+            preheader="This code is valid for 15 minutes.",
+        ),
+    )
 
 
 async def send_verification_email(*, user_id: uuid.UUID, recipient: str) -> None:
@@ -49,7 +70,7 @@ async def send_password_reset_email(*, user_id: uuid.UUID, recipient: str) -> No
         return
     token = issue_password_reset_token(user_id=user_id, secret=settings.auth_secret)
     link = _link("reset", token)
-    sentence = "Choose a new password by opening this link. It stays valid for 1 hour."
+    sentence = "Choose a new password by opening this link. It stays valid for 15 minutes."
     await _send(
         recipient=recipient,
         subject="Reset your Alerty password",
@@ -59,7 +80,7 @@ async def send_password_reset_email(*, user_id: uuid.UUID, recipient: str) -> No
             sentence=sentence,
             button="Choose a new password",
             link=link,
-            preheader="This link is valid for 1 hour.",
+            preheader="This link is valid for 15 minutes.",
         ),
     )
 

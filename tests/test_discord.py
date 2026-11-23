@@ -30,6 +30,7 @@ from alertify.notifications.errors import DeliveryError
 from alertify.notifications.message import AlertMessage
 from services.api.deps import get_discord_client
 from services.api.main import app
+from tests.conftest import confirm_signup
 from services.api.routers.channels import get_test_sender
 
 UTC = timezone.utc
@@ -188,6 +189,7 @@ async def _signup(client: AsyncClient, *, email: str) -> None:
         json={"name": "Ada", "email": email, "password": _PASSWORD},
     )
     assert response.status_code == 201
+    await confirm_signup(client, email)
 
 
 async def _count_channels() -> int:

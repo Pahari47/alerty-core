@@ -22,6 +22,7 @@ from alertify.monitors.status import mark_monitor_down
 from alertify.notifications import deliver_one, enqueue_one, send
 from alertify.notifications.message import AlertMessage
 from services.api.main import app
+from tests.conftest import confirm_signup, disable_default_email_channel
 from services.api.routers.channels import get_test_sender
 
 UTC = timezone.utc
@@ -104,9 +105,7 @@ async def _signup(client: AsyncClient, *, email: str) -> dict[str, object]:
         json={"name": "Ada", "email": email, "password": _PASSWORD},
     )
     assert response.status_code == 201
-    body = response.json()
-    assert isinstance(body, dict)
-    return body
+    return await confirm_signup(client, email)
 
 
 async def _set_plan(workspace_id: uuid.UUID, plan_id: uuid.UUID) -> None:
@@ -248,6 +247,7 @@ async def test_pagerduty_cuts_custom_details_on_a_code_point() -> None:
 async def test_marking_an_already_down_monitor_down_enqueues_one_trigger() -> None:
     async with session_factory() as session:
         created = await signup(session, "Ada", "pagerduty-down@example.com", _PASSWORD)
+        await disable_default_email_channel(session, created.workspace.id)
         monitor = await create_monitor(
             session,
             created.workspace.id,

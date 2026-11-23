@@ -10,7 +10,7 @@ from sqlalchemy import func, select
 
 from alertify.db.models.identity import ApiKey
 from alertify.db.session import session_factory
-from tests.conftest import _open_client
+from tests.conftest import _open_client, confirm_signup
 
 _PASSWORD = "correct-horse"
 _CREATE_KEYS = {
@@ -56,6 +56,7 @@ async def _signup(
         json={"name": name, "email": email, "password": _PASSWORD},
     )
     assert response.status_code == 201
+    await confirm_signup(client, email)
 
 
 async def _count(model: type) -> int:

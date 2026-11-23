@@ -12,7 +12,7 @@ from alertify.db.models.feedback import Feedback
 from alertify.db.session import session_factory
 from alertify.pings.rate_limit import PingRateLimiter
 from services.api.main import app
-from tests.conftest import _open_client
+from tests.conftest import _open_client, confirm_signup
 
 _PASSWORD = "correct-horse"
 _READ_ONLY = "This API key is read-only."
@@ -24,9 +24,7 @@ async def _signup(client: AsyncClient) -> dict[str, object]:
         json={"name": "Ada", "email": "ada@example.com", "password": _PASSWORD},
     )
     assert response.status_code == 201
-    body = response.json()
-    assert isinstance(body, dict)
-    return body
+    return await confirm_signup(client, "ada@example.com")
 
 
 async def _count() -> int:

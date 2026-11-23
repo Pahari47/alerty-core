@@ -20,6 +20,7 @@ from alertify.notifications import send
 from alertify.notifications.errors import DeliveryError
 from alertify.notifications.message import AlertMessage
 from services.api.main import app
+from tests.conftest import confirm_signup
 from services.api.routers.channels import get_test_sender
 
 UTC = timezone.utc
@@ -125,9 +126,7 @@ async def _signup(client: AsyncClient, *, email: str) -> dict[str, object]:
         json={"name": "Ada", "email": email, "password": _PASSWORD},
     )
     assert response.status_code == 201
-    body = response.json()
-    assert isinstance(body, dict)
-    return body
+    return await confirm_signup(client, email)
 
 
 async def _set_plan(workspace_id: uuid.UUID, plan_id: uuid.UUID) -> None:

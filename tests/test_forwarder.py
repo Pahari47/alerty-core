@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import select
 
 from alertify.auth.service import signup
+from tests.conftest import disable_default_email_channel
 from alertify.db.models.delivery import Channel, Event, Notification, NotificationAttempt
 from alertify.db.session import session_factory
 from alertify.monitors import create_monitor
@@ -26,6 +27,7 @@ _SLACK = {"webhook_url": "https://hooks.slack.com/services/T00/B00/secret"}
 async def _down(email: str) -> uuid.UUID:
     async with session_factory() as session:
         created = await signup(session, "Ada", email, _PASSWORD)
+        await disable_default_email_channel(session, created.workspace.id)
         monitor = await create_monitor(
             session,
             created.workspace.id,

@@ -31,7 +31,7 @@ from alertify.reports.schedule import (
     weekly_period,
 )
 from services.worker.main import run_once, run_report_pass
-from tests.conftest import _open_client
+from tests.conftest import _open_client, confirm_signup
 
 UTC = timezone.utc
 _PASSWORD = "correct-horse"
@@ -102,7 +102,7 @@ async def _signup_client(
         json={"name": name, "email": email, "password": _PASSWORD},
     )
     assert response.status_code == 201
-    return response.json()
+    return await confirm_signup(client, email)
 
 
 async def _state(workspace_id: uuid.UUID) -> dict[str, object]:
@@ -575,7 +575,7 @@ async def test_monthly_report_groups_monitors_and_splits_open_incidents(smtp: No
     }
     assert await _count(Event) == 0
     assert await _count(Notification) == 0
-    assert await _count(Channel) == 0
+    assert await _count(Channel) == 1
 
     assert await run_report_pass(_NOW, transport=transport) == 0
     assert len(transport.messages) == 1

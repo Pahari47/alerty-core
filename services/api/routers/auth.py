@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from alertify.auth.errors import (
     EmailAlreadyExists,
+    EmailUnverified,
     GoogleAccountConflict,
     GoogleEmailMismatch,
     GoogleEmailNotVerified,
@@ -15,13 +16,16 @@ from alertify.auth.errors import (
     GoogleTokenError,
     InvalidAccountToken,
     InvalidCredentials,
+    InvalidEmailCode,
     InvalidToken,
 )
-from alertify.auth.mail import send_password_reset_email, send_verification_email
+from alertify.auth.mail import send_password_reset_email, send_signup_code_email
 from alertify.auth.service import (
     AuthContext,
+    confirm_email_code,
     link_google,
     login,
+    resend_email_code,
     reset_password,
     revoke_session,
     sign_in_with_google,
@@ -48,6 +52,7 @@ from services.api.limits import (
     limit_google_link,
     limit_login,
     limit_logout,
+    limit_otp_resend,
     limit_reset,
     limit_session_read,
     limit_signup,
@@ -58,7 +63,10 @@ from services.api.schemas import (
     ForgotRequest,
     GoogleSignInRequest,
     LoginRequest,
+    OtpConfirmRequest,
+    OtpResendRequest,
     ResetPasswordRequest,
+    SignupAccepted,
     SignupRequest,
     VerifyEmailRequest,
     to_auth_response,
@@ -67,18 +75,19 @@ from services.api.schemas import (
 router = APIRouter(prefix="/v1/auth", tags=["auth"])
 
 _LINK_EXPIRED = "This link is invalid or has expired"
+_CODE_REJECTED = "That code is wrong or has expired"
+_CODE_REQUIRED = "Enter the code sent to your email"
 _GOOGLE_EMAIL = "This Google account uses a different email"
 _GOOGLE_LINKED = "This email is already linked to a different Google account"
 _GOOGLE_PASSWORD = "Sign in with your password to use this email"
 
 
-@router.post("/signup", status_code=201, response_model=AuthResponse)
+@router.post("/signup", status_code=201, response_model=SignupAccepted)
 async def signup_route(
     body: SignupRequest,
-    response: Response,
     _: None = Depends(limit_signup),
     session: AsyncSession = Depends(get_session),
-) -> AuthResponse:
+) -> SignupAccepted:
     try:
         result = await signup(session, body.name, body.email, body.password)
     except EmailAlreadyExists as exc:
@@ -86,9 +95,41 @@ async def signup_route(
             status_code=409,
             detail="Log in with that email, or reset the password.",
         ) from exc
-    payload = await _commit_session(session, response, result)
-    await _send_quietly(send_verification_email(user_id=result.user.id, recipient=result.user.email))
-    return payload
+    email = result.user.email
+    code = result.code
+    await session.commit()
+    await _send_quietly(send_signup_code_email(recipient=email, code=code))
+    return SignupAccepted(email=email)
+
+
+@router.post("/otp", response_model=AuthResponse)
+async def otp_route(
+    body: OtpConfirmRequest,
+    response: Response,
+    _: None = Depends(limit_verify),
+    session: AsyncSession = Depends(get_session),
+) -> AuthResponse:
+    try:
+        result = await confirm_email_code(session, body.email, body.code)
+    except InvalidEmailCode as exc:
+        await session.commit()
+        raise HTTPException(status_code=400, detail=_CODE_REJECTED) from exc
+    return await _commit_session(session, response, result)
+
+
+@router.post("/otp/resend", status_code=204)
+async def otp_resend_route(
+    body: OtpResendRequest,
+    _: None = Depends(limit_otp_resend),
+    session: AsyncSession = Depends(get_session),
+) -> Response:
+    issued = await resend_email_code(session, body.email)
+    await session.commit()
+    if issued is not None:
+        await _send_quietly(
+            send_signup_code_email(recipient=issued.recipient, code=issued.code)
+        )
+    return Response(status_code=204)
 
 
 @router.post("/login", response_model=AuthResponse)
@@ -102,6 +143,12 @@ async def login_route(
         result = await login(session, body.email, body.password)
     except InvalidCredentials as exc:
         raise HTTPException(status_code=401, detail="Invalid email or password") from exc
+    except EmailUnverified as exc:
+        code = exc.code
+        recipient = exc.recipient
+        await session.commit()
+        await _send_quietly(send_signup_code_email(recipient=recipient, code=code))
+        raise HTTPException(status_code=403, detail=_CODE_REQUIRED) from None
     return await _commit_session(session, response, result)
 
 
