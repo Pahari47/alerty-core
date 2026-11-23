@@ -7,7 +7,12 @@ from dataclasses import dataclass
 
 from alertify.config import settings
 
-TEST_BASE_URL = "https://test.dodopayments.com"
+_ALLOWED_BASE_URLS = frozenset(
+    {
+        "https://test.dodopayments.com",
+        "https://live.dodopayments.com",
+    }
+)
 
 _PAID = ("pro", "agency")
 PUBLIC_PLAN_CODES = ("free", "pro", "agency")
@@ -65,14 +70,14 @@ def billing_configured() -> bool:
 
 
 def calls_allowed() -> bool:
-    """Checkout and the portal also refuse any host other than the test host."""
+    """Checkout and the portal run only for the test or live host."""
     return billing_configured() and dodo_base_url() is not None
 
 
 def dodo_base_url() -> str | None:
-    """The test host, or None when the setting points somewhere else."""
+    """The test or live host, or None when the setting points somewhere else."""
     base = settings.dodo_payments_base_url.strip().rstrip("/")
-    if base != TEST_BASE_URL:
+    if base not in _ALLOWED_BASE_URLS:
         return None
     return base
 

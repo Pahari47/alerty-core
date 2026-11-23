@@ -1066,17 +1066,58 @@ async def test_dodo_client_gets_the_subscription() -> None:
 
 
 async def test_live_host_is_not_called() -> None:
+    seen: list[httpx.Request] = []
+
     def handler(request: httpx.Request) -> httpx.Response:
-        raise AssertionError(f"Dodo was called at {request.url}")
+        seen.append(request)
+        if request.url.path.endswith("/checkouts"):
+            return httpx.Response(
+                200,
+                json={"checkout_url": "https://live.dodopayments.com/checkout/session_live"},
+            )
+        return httpx.Response(
+            200,
+            json={"subscription_id": "sub_123", "status": "active", "product_id": "pdt_pro_month"},
+        )
 
     client = HttpxDodoClient(
         lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler))
     )
     with _configured(dodo_payments_base_url="https://live.dodopayments.com"):
-        with pytest.raises(BillingNotConfigured):
-            await client.create_checkout({"product_cart": [{"product_id": "pdt_pro_month", "quantity": 1}]})
-        with pytest.raises(BillingNotConfigured):
-            await client.retrieve_subscription("sub_123")
+        checkout_url = await client.create_checkout(
+            {"product_cart": [{"product_id": "pdt_pro_month", "quantity": 1}]}
+        )
+        payload = await client.retrieve_subscription("sub_123")
+    with _configured(dodo_payments_base_url="  https://live.dodopayments.com/  "):
+        await client.create_checkout(
+            {"product_cart": [{"product_id": "pdt_pro_month", "quantity": 1}]}
+        )
+    assert checkout_url == "https://live.dodopayments.com/checkout/session_live"
+    assert payload["subscription_id"] == "sub_123"
+    assert [str(request.url) for request in seen] == [
+        "https://live.dodopayments.com/checkouts",
+        "https://live.dodopayments.com/subscriptions/sub_123",
+        "https://live.dodopayments.com/checkouts",
+    ]
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"Dodo was called at {request.url}")
+
+    blocked = HttpxDodoClient(
+        lambda: httpx.AsyncClient(transport=httpx.MockTransport(refuse))
+    )
+    for base_url in (
+        "https://example.com",
+        "https://live.dodopayments.com.evil.example",
+        "https://not-live.dodopayments.com",
+    ):
+        with _configured(dodo_payments_base_url=base_url):
+            with pytest.raises(BillingNotConfigured):
+                await blocked.create_checkout(
+                    {"product_cart": [{"product_id": "pdt_pro_month", "quantity": 1}]}
+                )
+            with pytest.raises(BillingNotConfigured):
+                await blocked.retrieve_subscription("sub_123")
 
 
 def test_settings_repr_hides_dodo_secrets() -> None:

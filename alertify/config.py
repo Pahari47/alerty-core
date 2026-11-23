@@ -64,7 +64,7 @@ class Settings(BaseSettings):
     telegram_webhook_url: str = ""
     # Empty Dodo values leave the API running. Checkout then returns 400.
     # repr is off so a settings dump cannot print the API key or the webhook key.
-    # The base URL stays on the test host. The live host is not called.
+    # Default is the test host. Only the test and live hosts are called.
     dodo_payments_api_key: str = Field(default="", repr=False)
     dodo_payments_webhook_key: str = Field(default="", repr=False)
     dodo_payments_base_url: str = "https://test.dodopayments.com"

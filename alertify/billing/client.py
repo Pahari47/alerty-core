@@ -1,7 +1,7 @@
-"""HTTP calls to Dodo test mode. Tests pass a stand-in so nothing dials out.
+"""HTTP calls to Dodo. Tests pass a stand-in so nothing dials out.
 
 The API key is an Authorization header. It is not written to logs, and this
-client does not follow redirects. The live host is refused.
+client does not follow redirects. Only the test and live hosts are called.
 """
 
 import logging
@@ -41,7 +41,7 @@ def open_client() -> httpx.AsyncClient:
 
 
 class HttpxDodoClient:
-    """Call the test host. A non-2xx response raises without its body."""
+    """Call the test or live host. A non-2xx response raises without its body."""
 
     def __init__(self, client_factory: Callable[[], httpx.AsyncClient] | None = None) -> None:
         self._client_factory = client_factory or open_client
