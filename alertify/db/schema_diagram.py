@@ -27,6 +27,7 @@ _TABLE_ORDER = (
     "plans",
     "workspaces",
     "users",
+    "password_reset_nonces",
     "workspace_members",
     "api_keys",
     "projects",

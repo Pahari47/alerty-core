@@ -121,3 +121,167 @@ async def test_transport_checks_the_address_again_before_the_request() -> None:
     assert opened == []
     await transport.request("POST", "https://ops.example/hook", json={"text": "hi"})
     assert opened == ["https://ops.example/hook"]
+
+
+class _ScriptedStream:
+    """A TCP stream that answers one HTTP response and records SNI."""
+
+    def __init__(self) -> None:
+        self.sent = bytearray()
+        self.sni: str | None = None
+        self._inbound = (
+            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+
+    async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        del timeout
+        chunk = self._inbound[:max_bytes]
+        self._inbound = self._inbound[max_bytes:]
+        return chunk
+
+    async def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        del timeout
+        self.sent.extend(buffer)
+
+    async def aclose(self) -> None:
+        return None
+
+    async def start_tls(
+        self,
+        ssl_context: object,
+        server_hostname: str | None = None,
+        timeout: float | None = None,
+    ) -> "_ScriptedStream":
+        del ssl_context, timeout
+        self.sni = server_hostname
+        return self
+
+    def get_extra_info(self, info: str) -> None:
+        del info
+        return None
+
+
+def _patch_connect(monkeypatch: pytest.MonkeyPatch, spy: object) -> None:
+    import httpcore._backends.anyio as anyio_backend
+
+    monkeypatch.setattr(anyio_backend.AnyIOBackend, "connect_tcp", spy)
+
+
+async def test_transport_uses_the_first_checked_address_when_dns_would_rebind(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lookups: list[list[str]] = []
+
+    def resolve(host: str) -> list[str]:
+        assert host == "hooks.example"
+        if not lookups:
+            found = ["1.1.1.1", "8.8.8.8"]
+        else:
+            found = ["127.0.0.1"]
+        lookups.append(found)
+        return found
+
+    monkeypatch.setattr("alertify.notifications.channels._url.resolver", resolve)
+    stream = _ScriptedStream()
+    connected: list[str] = []
+
+    async def spy(
+        self: object,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: object = None,
+    ) -> _ScriptedStream:
+        del self, timeout, local_address, socket_options
+        connected.append(host)
+        assert port == 443
+        if host != "1.1.1.1":
+            import httpcore
+
+            raise httpcore.ConnectError("refused")
+        return stream
+
+    _patch_connect(monkeypatch, spy)
+    url = "https://hooks.example/hook"
+    transport = HttpxSmtpTransport(timeout=2.0)
+    response = await transport.request("POST", url, json={"text": "hi"})
+    assert response.status_code == 204
+    assert lookups == [["1.1.1.1", "8.8.8.8"]]
+    assert connected == ["1.1.1.1"]
+    assert stream.sni == "hooks.example"
+    sent = bytes(stream.sent).lower()
+    assert b"host: hooks.example" in sent
+    assert b"1.1.1.1" not in sent
+    assert b"127.0.0.1" not in sent
+    assert url.encode() not in sent
+
+
+async def test_transport_tries_checked_addresses_in_order_for_http(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpcore
+
+    lookups: list[list[str]] = []
+
+    def resolve(host: str) -> list[str]:
+        assert host == "alerts.example"
+        found = ["1.1.1.1", "8.8.8.8"]
+        lookups.append(found)
+        return found
+
+    monkeypatch.setattr("alertify.notifications.channels._url.resolver", resolve)
+    stream = _ScriptedStream()
+    connected: list[str] = []
+
+    async def spy(
+        self: object,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: object = None,
+    ) -> _ScriptedStream:
+        del self, timeout, local_address, socket_options
+        connected.append(host)
+        assert port == 80
+        if host == "8.8.8.8":
+            return stream
+        raise httpcore.ConnectError("refused")
+
+    _patch_connect(monkeypatch, spy)
+    url = "http://alerts.example/hook"
+    transport = HttpxSmtpTransport(timeout=2.0)
+    response = await transport.request("POST", url, json={"text": "hi"})
+    assert response.status_code == 204
+    assert lookups == [["1.1.1.1", "8.8.8.8"]]
+    assert connected == ["1.1.1.1", "8.8.8.8"]
+    assert stream.sni is None
+    sent = bytes(stream.sent).lower()
+    assert b"host: alerts.example" in sent
+    assert b"8.8.8.8" not in sent
+    assert url.encode() not in sent
+
+    async def refuse(
+        self: object,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: object = None,
+    ) -> _ScriptedStream:
+        del self, port, timeout, local_address, socket_options
+        connected.append(host)
+        raise httpcore.ConnectError(url)
+
+    _patch_connect(monkeypatch, refuse)
+    with pytest.raises(DeliveryError, match="^Connection failed$") as raised:
+        await transport.request("POST", url, json={"text": "hi"})
+    assert raised.value.retryable is True
+    assert url not in str(raised.value)
+    assert "alerts.example" not in str(raised.value)
+    assert "1.1.1.1" not in str(raised.value)
+    assert "8.8.8.8" not in str(raised.value)
+    assert connected[-2:] == ["1.1.1.1", "8.8.8.8"]
+    assert "10.0.0.1" not in connected
+    assert len(lookups) == 2

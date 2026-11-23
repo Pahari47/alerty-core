@@ -14,14 +14,15 @@ from starlette.requests import Request
 
 from alertify.auth.errors import InvalidToken
 from alertify.auth.google import GoogleClaims
-from alertify.auth.passwords import password_matches
+from alertify.auth.passwords import hash_password, password_matches
 from alertify.auth.tokens import (
     issue_email_verify_token,
     issue_password_reset_token,
+    read_password_reset_token,
     read_session,
 )
 from alertify.config import settings
-from alertify.db.models.identity import User, WorkspaceMember
+from alertify.db.models.identity import PasswordResetNonce, User, WorkspaceMember
 from alertify.db.session import session_factory
 from alertify.discord.state import read_discord_state, sign_discord_state
 from alertify.http.client_ip import client_ip
@@ -171,6 +172,24 @@ def test_connect_nonces_are_single_use() -> None:
     assert read_connect_token(telegram, secret=settings.auth_secret, now=now) is None
 
 
+def test_reset_token_read_does_not_spend_the_nonce() -> None:
+    now = datetime(2026, 6, 1, tzinfo=timezone.utc)
+    user_id = uuid.uuid4()
+    token = issue_password_reset_token(user_id=user_id, secret=settings.auth_secret, now=now)
+    first = read_password_reset_token(token, secret=settings.auth_secret, now=now)
+    second = read_password_reset_token(token, secret=settings.auth_secret, now=now)
+    assert first is not None
+    assert second is not None
+    assert first.user_id == user_id
+    assert second == first
+    expired = read_password_reset_token(
+        token,
+        secret=settings.auth_secret,
+        now=now + timedelta(hours=1),
+    )
+    assert expired is None
+
+
 def test_an_account_token_is_not_a_session() -> None:
     token = issue_email_verify_token(user_id=uuid.uuid4(), secret=settings.auth_secret)
     with pytest.raises(InvalidToken):
@@ -302,6 +321,90 @@ async def test_forgot_is_always_204_and_reset_revokes_the_old_cookie(
         )
     assert reused.status_code == 400
     assert reused.json() == {"detail": "This link is invalid or has expired"}
+    async with session_factory() as session:
+        spent = await session.scalar(select(func.count()).select_from(PasswordResetNonce))
+    assert spent == 1
+
+
+async def test_a_failed_reset_leaves_the_link_usable(
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent = _enable_smtp(monkeypatch)
+    await _signup(client, "retry-reset@example.com")
+    sent.clear()
+    async with _open_client() as anonymous:
+        forgot = await anonymous.post(
+            "/v1/auth/forgot",
+            json={"email": "retry-reset@example.com"},
+        )
+    assert forgot.status_code == 204
+    body = str(sent[0]["body"])
+    marker = "http://localhost:3000/reset?token="
+    token = body.split(marker, 1)[1].strip()
+
+    def boom(password: str) -> str:
+        raise RuntimeError("hash failed")
+
+    monkeypatch.setattr("alertify.auth.service.hash_password", boom)
+    with pytest.raises(RuntimeError, match="hash failed"):
+        async with _open_client() as anonymous:
+            await anonymous.post(
+                "/v1/auth/reset",
+                json={"token": token, "password": _NEXT_PASSWORD},
+            )
+    monkeypatch.setattr("alertify.auth.service.hash_password", hash_password)
+
+    user = await _user("retry-reset@example.com")
+    assert user.session_version == 0
+    assert password_matches(_PASSWORD, user.password_hash)
+    async with session_factory() as session:
+        pending = await session.scalar(select(func.count()).select_from(PasswordResetNonce))
+    assert pending == 0
+
+    async with _open_client() as anonymous:
+        reset = await anonymous.post(
+            "/v1/auth/reset",
+            json={"token": token, "password": _NEXT_PASSWORD},
+        )
+    assert reset.status_code == 200
+    user = await _user("retry-reset@example.com")
+    assert user.session_version == 1
+    assert password_matches(_NEXT_PASSWORD, user.password_hash)
+    async with session_factory() as session:
+        spent = await session.scalar(select(func.count()).select_from(PasswordResetNonce))
+    assert spent == 1
+
+    async with _open_client() as anonymous:
+        reused = await anonymous.post(
+            "/v1/auth/reset",
+            json={"token": token, "password": _NEXT_PASSWORD},
+        )
+    assert reused.status_code == 400
+    assert reused.json() == {"detail": "This link is invalid or has expired"}
+
+
+async def test_an_expired_reset_token_is_rejected(client: AsyncClient) -> None:
+    await _signup(client, "expired-reset@example.com")
+    user = await _user("expired-reset@example.com")
+    token = issue_password_reset_token(
+        user_id=user.id,
+        secret=settings.auth_secret,
+        now=datetime.now(timezone.utc) - timedelta(hours=2),
+    )
+    async with _open_client() as anonymous:
+        rejected = await anonymous.post(
+            "/v1/auth/reset",
+            json={"token": token, "password": _NEXT_PASSWORD},
+        )
+    assert rejected.status_code == 400
+    assert rejected.json() == {"detail": "This link is invalid or has expired"}
+    user = await _user("expired-reset@example.com")
+    assert password_matches(_PASSWORD, user.password_hash)
+    assert user.session_version == 0
+    async with session_factory() as session:
+        stored = await session.scalar(select(func.count()).select_from(PasswordResetNonce))
+    assert stored == 0
 
 
 async def test_forgot_stays_204_when_smtp_is_not_configured(

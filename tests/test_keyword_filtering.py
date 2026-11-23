@@ -370,7 +370,7 @@ async def test_get_and_head_stay_success_when_filtering_is_on(
     ingest: AsyncClient,
 ) -> None:
     await _signup(client, "keyword-get@example.com")
-    created = await _open_monitor(client, **_FILTERED)
+    created = await _open_monitor(client, **_FILTERED, only_post=False)
     token = str(created["ping_token"])
     monitor_id = created["id"]
 

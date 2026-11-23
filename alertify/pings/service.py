@@ -123,6 +123,9 @@ async def record_slug_ping(
     nothing. The caller commits. An unknown ping key raises
     ``PingKeyNotFound``. The key is not logged. Keyword filtering uses the
     same rule as a token ping: only a POST of this success URL is classified.
+    The request that inserts the monitor is recorded in this same transaction,
+    including a GET or HEAD, even though the new row stores ``only_post`` true.
+    A later read on that monitor does not record.
     """
     moment = _require_aware(now)
     ping_kind = _require_kind(kind)
@@ -168,6 +171,7 @@ async def record_slug_ping(
         rid=run_id,
         exit_code=code,
         method=http_method,
+        allow_read=created,
     )
     return created
 
@@ -365,9 +369,15 @@ async def _record_locked(
     exit_code: int | None,
     method: str,
     classify: bool = True,
+    allow_read: bool = False,
 ) -> None:
-    """Insert the ping and apply its rule. ``monitor`` is already the target row."""
-    if monitor.only_post and method != "POST":
+    """Insert the ping and apply its rule. ``monitor`` is already the target row.
+
+    ``allow_read`` is true only for the request that just inserted this
+    monitor. That request records. A later GET or HEAD still raises
+    ``OnlyPost`` when the flag is set.
+    """
+    if monitor.only_post and method != "POST" and not allow_read:
         raise OnlyPost
     stored_body = _clean_body(body)
     recorded = _filtered_kind(

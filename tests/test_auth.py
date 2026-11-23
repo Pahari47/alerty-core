@@ -232,7 +232,7 @@ async def test_duplicate_signup_is_conflict_and_does_not_create_a_workspace(
             json={**payload, "email": "ada@example.com"},
         )
     assert second.status_code == 409
-    assert second.json() == {"detail": "An account with this email already exists"}
+    assert second.json() == {"detail": "Log in with that email, or reset the password."}
     assert "set-cookie" not in second.headers
     assert await _counts() == before
 

@@ -68,7 +68,7 @@ async def create_monitor(
     tags: list[str],
     schedule: object,
     now: datetime,
-    only_post: bool = False,
+    only_post: bool = True,
     description: str | None = None,
     slug: str | None = None,
     keyword_filtering: bool = False,
@@ -81,8 +81,8 @@ async def create_monitor(
 
     The workspace plan is checked for capacity, then for the schedule.
     Each tag gets a badge when that workspace does not have one yet.
-    Status stays new and no event is written. ``only_post`` defaults to false,
-    so GET and POST both record until it is turned on. ``description`` is an
+    Status stays new and no event is written. ``only_post`` defaults to true,
+    so GET and HEAD do not record until it is turned off. ``description`` is an
     optional runbook. Blank and whitespace-only are stored as null. The text
     is not logged. ``slug`` is stored only when the monitor has a project.
     Omit it, or send one without a project, and the stored value is null.
@@ -142,9 +142,10 @@ async def create_slug_monitor(
     """Insert the monitor a slug ping creates when ``create=1`` finds none.
 
     The name and slug are the slug. The schedule is an interval of the plan
-    minimum. Grace is 300 seconds. Tags are empty, ``only_post`` is false, the
+    minimum. Grace is 300 seconds. Tags are empty, ``only_post`` is true, the
     description is null, and the channel set stays the default set. The monitor
     gets its own ping token and badge. Capacity is checked by ``create_monitor``.
+    The request that inserts this monitor still records its ping.
     """
     cleaned = _require_slug(slug)
     if cleaned is None:
@@ -159,7 +160,7 @@ async def create_slug_monitor(
         tags=[],
         schedule=interval_of_seconds(seconds),
         now=now,
-        only_post=False,
+        only_post=True,
         description=None,
         slug=cleaned,
     )

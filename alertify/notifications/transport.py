@@ -4,13 +4,14 @@ import asyncio
 import logging
 import smtplib
 import ssl
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from email.message import EmailMessage
 from typing import Any, Protocol
 
+import httpcore
 import httpx
 
-from alertify.notifications.channels._url import require_http_url
+from alertify.notifications.channels._url import check_http_url
 from alertify.notifications.errors import DeliveryError
 
 _TIMEOUT_SECONDS = 10.0
@@ -74,6 +75,56 @@ def error_from_httpx(exc: BaseException) -> DeliveryError | None:
     return None
 
 
+class _PinnedBackend(httpcore.AsyncNetworkBackend):
+    """Open TCP to addresses a URL check already accepted.
+
+    ``connect_tcp`` receives the URL hostname and does not resolve it. The
+    Host header and TLS SNI stay on that hostname because the request URL
+    is unchanged.
+    """
+
+    def __init__(self, addresses: tuple[str, ...]) -> None:
+        self._addresses = addresses
+        self._inner = httpcore.AnyIOBackend()
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Iterable[Any] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        del host
+        last: BaseException | None = None
+        for address in self._addresses:
+            try:
+                return await self._inner.connect_tcp(
+                    address,
+                    port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except (httpcore.ConnectError, httpcore.ConnectTimeout, TimeoutError, OSError) as exc:
+                last = exc
+        if last is not None:
+            raise last
+        raise httpcore.ConnectError("Connection failed")
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options: Iterable[Any] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        del path, timeout, socket_options
+        raise httpcore.ConnectError("Connection failed")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
 class HttpxSmtpTransport:
     """HTTP through httpx and email through smtplib on a worker thread."""
 
@@ -84,10 +135,18 @@ class HttpxSmtpTransport:
         client_factory: Callable[[], httpx.AsyncClient] | None = None,
     ) -> None:
         self._timeout = timeout
-        self._client_factory = client_factory or self._open_client
+        # A factory is a test stand-in. The real client pins the checked addresses.
+        self._client_factory = client_factory
 
-    def _open_client(self) -> httpx.AsyncClient:
-        return httpx.AsyncClient(timeout=self._timeout, follow_redirects=False)
+    def _open_pinned_client(self, addresses: tuple[str, ...]) -> httpx.AsyncClient:
+        """httpx keeps the URL host for Host and SNI. TCP uses ``addresses``."""
+        transport = httpx.AsyncHTTPTransport(retries=0)
+        transport._pool._network_backend = _PinnedBackend(addresses)  # type: ignore[attr-defined]
+        return httpx.AsyncClient(
+            timeout=self._timeout,
+            follow_redirects=False,
+            transport=transport,
+        )
 
     async def request(
         self,
@@ -99,12 +158,21 @@ class HttpxSmtpTransport:
     ) -> HttpResponse:
         _silence_http_logs()
         try:
-            require_http_url(url, https_only=False)
+            checked = check_http_url(url, https_only=False)
         except DeliveryError:
             raise DeliveryError("Invalid channel config", retryable=False) from None
+        if self._client_factory is None:
+            client_cm = self._open_pinned_client(checked.addresses)
+        else:
+            client_cm = self._client_factory()
         try:
-            async with self._client_factory() as client:
-                response = await client.request(method, url, json=json, headers=headers)
+            async with client_cm as client:
+                response = await client.request(
+                    method,
+                    checked.url,
+                    json=json,
+                    headers=headers,
+                )
         except Exception as exc:
             mapped = error_from_httpx(exc)
             if mapped is None:

@@ -1116,7 +1116,7 @@ _READS = (
 
 
 async def test_get_and_head_still_record_when_only_post_is_false(ingest: AsyncClient) -> None:
-    monitor_id, token = await _new_monitor("get-open@example.com")
+    monitor_id, token = await _new_monitor("get-open@example.com", only_post=False)
     got = await ingest.get(f"/ping/{token}")
     assert got.status_code == 200
     assert got.text == "ok\n"
@@ -1429,7 +1429,7 @@ async def test_slug_create_then_later_post_and_token_ping(
         assert monitor.interval_seconds == plan.min_interval_seconds
         assert monitor.schedule_type == "interval"
         assert list(monitor.tags) == []
-        assert monitor.only_post is False
+        assert monitor.only_post is True
         assert monitor.description is None
         assert monitor.channels_customized is False
         assert monitor.ping_token != key
@@ -1461,8 +1461,52 @@ async def test_slug_create_then_later_post_and_token_ping(
 
     head = await ingest.head(f"/ping/{key}/database-backup")
     assert head.status_code == 200
-    assert _head_length(head) == len(b"ok\n")
-    assert await _ping_count(monitor_id) == 5
+    assert _head_length(head) == len(b"Only POST\n")
+    assert await _ping_count(monitor_id) == 4
+
+
+async def test_creating_get_or_head_records_and_a_later_read_does_not(
+    client: AsyncClient,
+    ingest: AsyncClient,
+) -> None:
+    await _open_account(client, "slug-create-read@example.com")
+    key = await _ping_key(client)
+    created_get = await ingest.get(f"/ping/{key}/from-get", params={"create": "1"})
+    assert created_get.status_code == 201
+    assert created_get.text == "ok\n"
+    created_head = await ingest.head(f"/ping/{key}/from-head", params={"create": "1"})
+    assert created_head.status_code == 201
+    assert created_head.text == ""
+    assert _head_length(created_head) == len(b"ok\n")
+
+    listed = (await client.get("/v1/monitors")).json()
+    by_slug = {row["slug"]: row for row in listed}
+    assert set(by_slug) == {"from-get", "from-head"}
+    for row in by_slug.values():
+        assert row["only_post"] is True
+        assert row["status"] == "up"
+        monitor_id = uuid.UUID(str(row["id"]))
+        assert await _ping_count(monitor_id) == 1
+        assert (await _stored(monitor_id))["last_ping_at"] is not None
+
+    later = await ingest.get(f"/ping/{key}/from-get")
+    assert later.status_code == 200
+    assert later.text == "Only POST\n"
+    later_head = await ingest.head(f"/ping/{key}/from-head")
+    assert later_head.status_code == 200
+    assert _head_length(later_head) == len(b"Only POST\n")
+    get_id = uuid.UUID(str(by_slug["from-get"]["id"]))
+    head_id = uuid.UUID(str(by_slug["from-head"]["id"]))
+    assert await _ping_count(get_id) == 1
+    assert await _ping_count(head_id) == 1
+    assert (await _stored(get_id))["status"] == "up"
+    assert (await _stored(head_id))["status"] == "up"
+
+    posted = await ingest.post(f"/ping/{key}/from-get", content=b"again")
+    assert posted.status_code == 200
+    assert posted.text == "ok\n"
+    assert await _ping_count(get_id) == 2
+    assert await _ping_count(head_id) == 1
 
 
 async def test_duplicate_slug_in_another_project_records_nothing(

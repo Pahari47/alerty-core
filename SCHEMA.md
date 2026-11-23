@@ -14,6 +14,7 @@ A nullable foreign key is drawn with an open end on the parent.
 ```mermaid
 erDiagram
     plans ||--o{ workspaces : plan_id
+    users ||--o{ password_reset_nonces : user_id
     workspaces ||--o{ workspace_members : workspace_id
     users ||--o{ workspace_members : user_id
     workspaces ||--o{ api_keys : workspace_id
@@ -87,6 +88,14 @@ erDiagram
         string picture_url "nullable"
         timestamptz email_verified_at "nullable"
         int session_version
+        timestamptz created_at
+        timestamptz updated_at
+    }
+    password_reset_nonces {
+        uuid id PK
+        uuid user_id FK
+        string nonce UK
+        timestamptz expires_at
         timestamptz created_at
         timestamptz updated_at
     }
@@ -316,6 +325,10 @@ erDiagram
 | users | `pk_users` | id | primary key |
 | users | `uq_users_email` | email | unique |
 | users | `uq_users_google_sub` | google_sub | unique |
+| password_reset_nonces | `pk_password_reset_nonces` | id | primary key |
+| password_reset_nonces | `uq_password_reset_nonces_nonce` | nonce | unique |
+| password_reset_nonces | `ix_password_reset_nonces_expires_at` | expires_at |  |
+| password_reset_nonces | `ix_password_reset_nonces_user_id` | user_id |  |
 | workspace_members | `pk_workspace_members` | id | primary key |
 | workspace_members | `uq_workspace_members_workspace_id_user_id` | workspace_id, user_id | unique |
 | workspace_members | `ix_workspace_members_user_id` | user_id |  |

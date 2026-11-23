@@ -84,7 +84,7 @@ async def signup_route(
     except EmailAlreadyExists as exc:
         raise HTTPException(
             status_code=409,
-            detail="An account with this email already exists",
+            detail="Log in with that email, or reset the password.",
         ) from exc
     payload = await _commit_session(session, response, result)
     await _send_quietly(send_verification_email(user_id=result.user.id, recipient=result.user.email))
@@ -171,11 +171,17 @@ async def reset_route(
     _: None = Depends(limit_reset),
     session: AsyncSession = Depends(get_session),
 ) -> AuthResponse:
-    user_id = read_password_reset_token(body.token, secret=settings.auth_secret)
-    if user_id is None:
+    grant = read_password_reset_token(body.token, secret=settings.auth_secret)
+    if grant is None:
         raise HTTPException(status_code=400, detail=_LINK_EXPIRED)
     try:
-        result = await reset_password(session, user_id, body.password)
+        result = await reset_password(
+            session,
+            grant.user_id,
+            body.password,
+            nonce=grant.nonce,
+            expires_at=grant.expires_at,
+        )
     except (InvalidAccountToken, InvalidCredentials) as exc:
         raise HTTPException(status_code=400, detail=_LINK_EXPIRED) from exc
     return await _commit_session(session, response, result)

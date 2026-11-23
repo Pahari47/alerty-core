@@ -153,6 +153,45 @@ class User(Base):
     updated_at: Mapped[datetime] = updated_at_column()
 
 
+class PasswordResetNonce(Base):
+    """A password-reset nonce that has been spent.
+
+    The row is written in the same transaction as the new password. A second
+    use of that nonce is rejected. Email verification tokens are not stored.
+    The nonce is not logged.
+    """
+
+    __tablename__ = "password_reset_nonces"
+    __table_args__ = (
+        UniqueConstraint("nonce", name="uq_password_reset_nonces_nonce"),
+        CheckConstraint(
+            "nonce = btrim(nonce) AND char_length(nonce) BETWEEN 1 AND 128",
+            name="nonce_trimmed",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        PgUUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    nonce: Mapped[str] = mapped_column(
+        String(128),
+        nullable=False,
+        comment="Single-use password reset nonce. Never logged.",
+    )
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        index=True,
+        comment="The token's original expiry. An expired nonce is rejected.",
+    )
+    created_at: Mapped[datetime] = created_at_column()
+    updated_at: Mapped[datetime] = updated_at_column()
+
+
 class WorkspaceMember(Base):
     __tablename__ = "workspace_members"
     __table_args__ = (

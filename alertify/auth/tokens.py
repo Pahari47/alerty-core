@@ -14,6 +14,7 @@ import json
 import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
+from typing import NamedTuple
 
 import jwt
 
@@ -25,10 +26,20 @@ _PASSWORD_RESET = "password-reset"
 _EMAIL_VERIFY_TTL = 24 * 60 * 60
 _PASSWORD_RESET_TTL = 60 * 60
 _MAX_TOKEN_LENGTH = 4000
-# Password-reset nonce -> expiry. A restart forgets the set, so a token can
-# be used again until its original expiry. Verification links stay reusable.
-_used_reset_nonces: dict[str, int] = {}
+_MAX_NONCE_LENGTH = 128
 _URLSAFE = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+
+
+class PasswordResetGrant(NamedTuple):
+    """A signed reset token that has not been spent yet.
+
+    ``nonce`` is the single-use value. The caller stores it. This module
+    does not. The token text is not logged.
+    """
+
+    user_id: uuid.UUID
+    nonce: str
+    expires_at: datetime
 
 
 def issue_token(
@@ -104,8 +115,14 @@ def read_email_verify_token(
     secret: str,
     now: datetime | None = None,
 ) -> uuid.UUID | None:
-    """The user id when the signature, purpose, and expiry all hold."""
-    return _read_account_token(token, purpose=_EMAIL_VERIFY, secret=secret, now=now)
+    """The user id when the signature, purpose, and expiry all hold.
+
+    The link stays reusable until it expires. The nonce is not stored.
+    """
+    parsed = _read_account_token(token, purpose=_EMAIL_VERIFY, secret=secret, now=now)
+    if parsed is None:
+        return None
+    return parsed[0]
 
 
 def issue_password_reset_token(
@@ -115,7 +132,11 @@ def issue_password_reset_token(
     now: datetime | None = None,
     ttl_seconds: int = _PASSWORD_RESET_TTL,
 ) -> str:
-    """Url-safe password reset token. It expires in 1 hour and works once."""
+    """Url-safe password reset token. It expires in 1 hour.
+
+    Reading it does not spend the nonce. The caller records the nonce when
+    the password change commits.
+    """
     return _issue_account_token(
         purpose=_PASSWORD_RESET,
         user_id=user_id,
@@ -130,12 +151,21 @@ def read_password_reset_token(
     *,
     secret: str,
     now: datetime | None = None,
-) -> uuid.UUID | None:
-    """The user id when the signature, purpose, and expiry all hold.
+) -> PasswordResetGrant | None:
+    """The user, nonce, and expiry when the signature, purpose, and expiry hold.
 
-    The nonce is remembered until expiry. A second read returns None.
+    A second read of the same token still returns the grant. Spending the
+    nonce is the caller's job. An expired token returns None.
     """
-    return _read_account_token(token, purpose=_PASSWORD_RESET, secret=secret, now=now)
+    parsed = _read_account_token(token, purpose=_PASSWORD_RESET, secret=secret, now=now)
+    if parsed is None:
+        return None
+    user_id, nonce, exp = parsed
+    return PasswordResetGrant(
+        user_id=user_id,
+        nonce=nonce,
+        expires_at=datetime.fromtimestamp(exp, tz=timezone.utc),
+    )
 
 
 def _issue_account_token(
@@ -164,7 +194,7 @@ def _read_account_token(
     purpose: str,
     secret: str,
     now: datetime | None,
-) -> uuid.UUID | None:
+) -> tuple[uuid.UUID, str, int] | None:
     if not isinstance(token, str) or not token or len(token) > _MAX_TOKEN_LENGTH:
         return None
     parts = token.split(".")
@@ -177,10 +207,10 @@ def _read_account_token(
     expected = hmac.new(_secret_bytes(secret), body, hashlib.sha256).digest()
     if len(signature) != len(expected) or not hmac.compare_digest(signature, expected):
         return None
-    return _account_user_id(body, purpose, now or datetime.now(timezone.utc))
+    return _account_claims(body, purpose, now or datetime.now(timezone.utc))
 
 
-def _account_user_id(body: bytes, purpose: str, now: datetime) -> uuid.UUID | None:
+def _account_claims(body: bytes, purpose: str, now: datetime) -> tuple[uuid.UUID, str, int] | None:
     try:
         payload = json.loads(body)
     except json.JSONDecodeError:
@@ -191,28 +221,20 @@ def _account_user_id(body: bytes, purpose: str, now: datetime) -> uuid.UUID | No
     nonce = payload.get("nonce")
     if isinstance(exp, bool) or not isinstance(exp, int):
         return None
-    if not isinstance(nonce, str) or not nonce:
+    if (
+        not isinstance(nonce, str)
+        or not nonce
+        or len(nonce) > _MAX_NONCE_LENGTH
+        or nonce != nonce.strip()
+    ):
         return None
     if int(now.timestamp()) >= exp:
         return None
-    if purpose == _PASSWORD_RESET and not _accept_reset_nonce(nonce, exp, now):
-        return None
     try:
-        return uuid.UUID(str(payload.get("user_id")))
+        user_id = uuid.UUID(str(payload.get("user_id")))
     except (ValueError, TypeError, AttributeError):
         return None
-
-
-def _accept_reset_nonce(nonce: str, exp: int, now: datetime) -> bool:
-    """True the first time this reset nonce is accepted."""
-    current = int(now.timestamp())
-    stale = [item for item, expires in _used_reset_nonces.items() if current >= expires]
-    for item in stale:
-        del _used_reset_nonces[item]
-    if nonce in _used_reset_nonces:
-        return False
-    _used_reset_nonces[nonce] = exp
-    return True
+    return user_id, nonce, exp
 
 
 def _secret_bytes(secret: str) -> bytes:

@@ -1104,32 +1104,32 @@ async def test_replace_channels_for_another_workspace_is_not_found(client: Async
         assert still.json()["channel_ids"] == []
 
 
-async def test_only_post_defaults_false_and_patch_toggles_it(client: AsyncClient) -> None:
+async def test_only_post_defaults_true_and_patch_toggles_it(client: AsyncClient) -> None:
     await _signup(client)
     created = await client.post("/v1/monitors", json=_body())
     assert created.status_code == 201
     body = created.json()
     _assert_monitor_body(body)
-    assert body["only_post"] is False
+    assert body["only_post"] is True
     monitor_id = body["id"]
     stored = await _load(uuid.UUID(monitor_id))
     assert stored is not None
-    assert stored["only_post"] is False
+    assert stored["only_post"] is True
 
     listed = await client.get("/v1/monitors")
     assert listed.status_code == 200
-    assert listed.json()[0]["only_post"] is False
+    assert listed.json()[0]["only_post"] is True
     fetched = await client.get(f"/v1/monitors/{monitor_id}")
     assert fetched.status_code == 200
-    assert fetched.json()["only_post"] is False
+    assert fetched.json()["only_post"] is True
 
     omitted = await client.patch(f"/v1/monitors/{monitor_id}", json={"name": "Renamed"})
     assert omitted.status_code == 200
     assert omitted.json()["name"] == "Renamed"
-    assert omitted.json()["only_post"] is False
+    assert omitted.json()["only_post"] is True
     renamed = await _load(uuid.UUID(monitor_id))
     assert renamed is not None
-    assert renamed["only_post"] is False
+    assert renamed["only_post"] is True
 
     enabled = await client.post("/v1/monitors", json=_body(name="Strict", only_post=True))
     assert enabled.status_code == 201
@@ -1153,7 +1153,7 @@ async def test_only_post_defaults_false_and_patch_toggles_it(client: AsyncClient
     assert await _count(Monitor) == before
     untouched = await _load(uuid.UUID(monitor_id))
     assert untouched is not None
-    assert untouched["only_post"] is False
+    assert untouched["only_post"] is True
 
     turned_on = await client.patch(f"/v1/monitors/{monitor_id}", json={"only_post": True})
     assert turned_on.status_code == 200

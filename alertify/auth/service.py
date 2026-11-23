@@ -4,7 +4,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from sqlalchemy import case, select
+from sqlalchemy import case, delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -21,7 +21,7 @@ from alertify.auth.errors import (
 from alertify.auth.google import GoogleClaims
 from alertify.auth.passwords import hash_password, password_matches
 from alertify.db.models.enums import ApiKeyAccess, MemberRole
-from alertify.db.models.identity import User, Workspace, WorkspaceMember
+from alertify.db.models.identity import PasswordResetNonce, User, Workspace, WorkspaceMember
 from alertify.db.models.plan import Plan
 from alertify.workspaces import create_owner_workspace
 
@@ -29,6 +29,8 @@ _MIN_PASSWORD_LENGTH = 8
 _MAX_PASSWORD_LENGTH = 128
 _MAX_NAME_LENGTH = 200
 _MAX_PICTURE_URL = 2048
+_MAX_RESET_NONCE = 128
+_RESET_NONCE_UNIQUE = "uq_password_reset_nonces_nonce"
 
 
 @dataclass(frozen=True)
@@ -194,12 +196,21 @@ async def reset_password(
     session: AsyncSession,
     user_id: uuid.UUID,
     password: str,
+    *,
+    nonce: str,
+    expires_at: datetime,
 ) -> AuthContext:
-    """Store a new password hash and revoke existing session cookies."""
+    """Store a new password hash, spend the reset nonce, and revoke cookies.
+
+    The nonce row is flushed in this transaction. The caller commits. A
+    failure before that commit leaves the nonce unspent. The nonce is not
+    logged.
+    """
     _require_password(password)
     user = await session.get(User, user_id, with_for_update=True)
     if user is None:
         raise InvalidAccountToken
+    await _spend_reset_nonce(session, user.id, nonce, expires_at)
     user.password_hash = hash_password(password)
     user.session_version = user.session_version + 1
     await session.flush()
@@ -342,6 +353,47 @@ async def _user_by_email(session: AsyncSession, email: str) -> User | None:
     return await session.scalar(select(User).where(User.email == email))
 
 
+async def _spend_reset_nonce(
+    session: AsyncSession,
+    user_id: uuid.UUID,
+    nonce: str,
+    expires_at: datetime,
+) -> None:
+    """Insert the nonce. A duplicate or an expired value is an invalid token.
+
+    Expired rows may be deleted here. That delete is part of this transaction,
+    so a later rollback puts them back. The nonce is not logged.
+    """
+    if (
+        not isinstance(nonce, str)
+        or not nonce
+        or len(nonce) > _MAX_RESET_NONCE
+        or nonce != nonce.strip()
+    ):
+        raise InvalidAccountToken
+    if expires_at.tzinfo is None or expires_at.utcoffset() is None:
+        raise InvalidAccountToken
+    now = datetime.now(timezone.utc)
+    if expires_at <= now:
+        raise InvalidAccountToken
+    await session.execute(
+        delete(PasswordResetNonce).where(PasswordResetNonce.expires_at <= now)
+    )
+    session.add(
+        PasswordResetNonce(
+            user_id=user_id,
+            nonce=nonce,
+            expires_at=expires_at,
+        )
+    )
+    try:
+        await session.flush()
+    except IntegrityError as exc:
+        if _constraint_name(exc) == _RESET_NONCE_UNIQUE:
+            raise InvalidAccountToken from None
+        raise
+
+
 def _require_name(name: str) -> str:
     trimmed = name.strip()
     if not trimmed:
@@ -376,7 +428,7 @@ def _constraint_name(exc: IntegrityError) -> str | None:
             return str(name)
         orig = getattr(orig, "orig", None) or getattr(orig, "__cause__", None)
     text = str(exc.orig) if exc.orig is not None else str(exc)
-    for name in ("uq_users_email", "uq_users_google_sub"):
+    for name in ("uq_users_email", "uq_users_google_sub", _RESET_NONCE_UNIQUE):
         if name in text:
             return name
     return None

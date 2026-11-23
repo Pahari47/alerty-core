@@ -60,7 +60,7 @@ class MonitorCreateRequest(BaseModel):
     project_id: uuid.UUID | None = None
     tags: list[str] = Field(default_factory=list)
     schedule: dict[str, Any]
-    only_post: bool = False
+    only_post: bool = True
     description: str | None = None
     slug: str | None = None
     keyword_filtering: StrictBool = False

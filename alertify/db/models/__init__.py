@@ -23,7 +23,7 @@ from alertify.db.models.enums import (
     ReportCadence,
     ScheduleType,
 )
-from alertify.db.models.identity import ApiKey, User, Workspace, WorkspaceMember
+from alertify.db.models.identity import ApiKey, PasswordResetNonce, User, Workspace, WorkspaceMember
 from alertify.db.models.monitoring import (
     Badge,
     ChannelGroup,
@@ -63,6 +63,7 @@ __all__ = [
     "NotificationAttempt",
     "NotificationAttemptStatus",
     "NotificationStatus",
+    "PasswordResetNonce",
     "Ping",
     "PingKind",
     "Plan",

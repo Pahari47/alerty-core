@@ -3,6 +3,7 @@
 import ipaddress
 import socket
 from collections.abc import Callable
+from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 from alertify.notifications.errors import DeliveryError
@@ -45,6 +46,18 @@ def _system_resolve(host: str) -> list[str]:
 resolver: Resolver = _system_resolve
 
 
+@dataclass(frozen=True)
+class CheckedHttpUrl:
+    """A URL whose public addresses were accepted by one lookup.
+
+    ``addresses`` is that lookup, in order. A later connect must use these
+    values and must not resolve the hostname again.
+    """
+
+    url: str
+    addresses: tuple[str, ...]
+
+
 def require_http_url(
     value: object,
     *,
@@ -55,6 +68,20 @@ def require_http_url(
 
     ``resolve`` maps a hostname to addresses. The default uses
     ``socket.getaddrinfo``. The error text does not include the URL.
+    """
+    return check_http_url(value, https_only=https_only, resolve=resolve).url
+
+
+def check_http_url(
+    value: object,
+    *,
+    https_only: bool,
+    resolve: Resolver | None = None,
+) -> CheckedHttpUrl:
+    """Return the URL and the public addresses this check accepted.
+
+    The address list is the lookup this function already made, in that order.
+    A literal address is that literal. The error text does not include the URL.
     """
     if not isinstance(value, str) or not value.strip():
         raise DeliveryError(_INVALID, retryable=False)
@@ -68,8 +95,8 @@ def require_http_url(
         raise DeliveryError(_INVALID, retryable=False)
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise DeliveryError(_INVALID, retryable=False)
-    _require_public_host(parsed.hostname, resolve=resolve)
-    return raw
+    addresses = _public_addresses(parsed.hostname, resolve=resolve)
+    return CheckedHttpUrl(url=raw, addresses=addresses)
 
 
 def require_apprise_url(url: str, *, resolve: Resolver | None = None) -> None:
@@ -93,6 +120,15 @@ def require_apprise_url(url: str, *, resolve: Resolver | None = None) -> None:
 
 
 def _require_public_host(host: str, *, resolve: Resolver | None) -> None:
+    _public_addresses(host, resolve=resolve)
+
+
+def _public_addresses(host: str, *, resolve: Resolver | None) -> tuple[str, ...]:
+    """Public addresses for ``host``, in lookup order.
+
+    One private address rejects the host. A literal that is public is returned
+    as that address. The error text does not include the host.
+    """
     name = host.rstrip(".").lower()
     if not name or name == "localhost":
         raise DeliveryError(_INVALID, retryable=False)
@@ -103,7 +139,8 @@ def _require_public_host(host: str, *, resolve: Resolver | None) -> None:
     if literal is not None:
         if _blocked(literal):
             raise DeliveryError(_INVALID, retryable=False)
-        return
+        return (str(literal),)
+    accepted: list[str] = []
     for address in _lookup(name, resolve):
         try:
             parsed = ipaddress.ip_address(address)
@@ -111,6 +148,10 @@ def _require_public_host(host: str, *, resolve: Resolver | None) -> None:
             raise DeliveryError(_INVALID, retryable=False) from None
         if _blocked(parsed):
             raise DeliveryError(_INVALID, retryable=False)
+        accepted.append(address)
+    if not accepted:
+        raise DeliveryError(_INVALID, retryable=False)
+    return tuple(accepted)
 
 
 def _lookup(host: str, resolve: Resolver | None) -> list[str]:

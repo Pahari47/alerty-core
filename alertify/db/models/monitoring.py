@@ -183,8 +183,8 @@ class Monitor(Base):
     only_post: Mapped[bool] = mapped_column(
         Boolean,
         nullable=False,
-        default=False,
-        server_default=text("false"),
+        default=True,
+        server_default=text("true"),
         comment="When true, only POST records a ping. GET and HEAD do not.",
     )
     description: Mapped[str | None] = mapped_column(
