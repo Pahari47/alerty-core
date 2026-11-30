@@ -1,37 +1,50 @@
 # Alerty API
 
-FastAPI starter for Alerty.
+Alerty watches scheduled jobs. The job calls a URL when it finishes. If that call does not arrive on time, Alerty opens an incident and sends an alert.
 
-## Setup
+This repository is the HTTP API, the ping receiver, the missed-ping worker, and the alert sender. The dashboard lives in [alertify-frontend](https://github.com/Pahari47/alertify-frontend).
+
+## Run it locally
+
+You need Python 3.12 and Docker.
 
 ```bash
 python3 -m venv venv
 source venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements.txt -r requirements-dev.txt
 cp .env.example .env
 ```
 
-## Database
-
-PostgreSQL. Schema changes go through Alembic. From this directory:
+Put a random `AUTH_SECRET` of at least 32 characters in `.env`. Leave the other keys empty until you use that integration. `.env` stays on your machine.
 
 ```bash
 docker compose up -d postgres
-source venv/bin/activate
 alembic upgrade head
-```
-
-`alembic downgrade base` reverses every revision.
-
-## Run
-
-Set `AUTH_SECRET` in `.env` (at least 32 characters) before starting.
-
-```bash
-source venv/bin/activate
 uvicorn services.api.main:app --reload
 ```
 
+In separate terminals:
+
+```bash
+uvicorn services.ingest.main:app --port 8001 --no-access-log
+python -m services.worker.main
+python -m services.forwarder.main
+```
+
 - API: http://127.0.0.1:8000
-- Docs: http://127.0.0.1:8000/docs
+- Interactive docs: http://127.0.0.1:8000/docs
 - Health: http://127.0.0.1:8000/health
+
+The API listens on port 8000. Ingest listens on port 8001. The worker notices a missed ping. The forwarder delivers the alert.
+
+## Tests
+
+Start Postgres first, then:
+
+```bash
+pytest
+```
+
+## Heartbeat
+
+Create a monitor, then call the ping URL it gives you each time the job succeeds. A late ping becomes an incident. The next successful ping marks it recovered.
