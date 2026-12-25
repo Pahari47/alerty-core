@@ -57,3 +57,18 @@ async def remove_due(monitor_id: uuid.UUID) -> None:
         await client.zrem(DUE_KEY, str(monitor_id))
     except Exception:
         logger.warning("Redis due set update failed")
+
+
+async def list_due(now: datetime) -> list[uuid.UUID]:
+    """Monitor ids whose due score is at or before ``now``. Redis errors propagate."""
+    if not redis_enabled():
+        return []
+    client = await get_redis()
+    if client is None:
+        return []
+    members = await client.zrangebyscore(DUE_KEY, "-inf", now.timestamp())
+    ids: list[uuid.UUID] = []
+    for member in members:
+        text = member.decode() if isinstance(member, bytes) else str(member)
+        ids.append(uuid.UUID(text))
+    return ids

@@ -3,6 +3,7 @@
 Flushes and does not commit. The caller owns the transaction.
 """
 
+import uuid
 from datetime import datetime
 
 from sqlalchemy import select
@@ -41,6 +42,33 @@ async def mark_one_overdue(session: AsyncSession, now: datetime) -> Monitor | No
         return None
     await mark_missed(session, monitor, moment)
     return monitor
+
+
+async def mark_if_due(
+    session: AsyncSession,
+    monitor_id: uuid.UUID,
+    now: datetime,
+) -> tuple[Monitor | None, bool]:
+    """Lock one monitor by id and mark it down when it is still due.
+
+    Returns ``(None, False)`` when the row is gone. Returns ``(monitor, False)``
+    when the row is present but not due. Returns ``(monitor, True)`` after
+    ``mark_missed``. Does not commit.
+    """
+    moment = _require_aware(now)
+    monitor = await session.scalar(
+        select(Monitor)
+        .where(Monitor.id == monitor_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if monitor is None:
+        return None, False
+    deadline = monitor.next_expected_at
+    if monitor.status not in _DUE or deadline is None or deadline > moment:
+        return monitor, False
+    await mark_missed(session, monitor, moment)
+    return monitor, True
 
 
 def _require_aware(now: datetime) -> datetime:

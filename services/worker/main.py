@@ -8,12 +8,25 @@ Run it from backend-alertify as:
 import asyncio
 import logging
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 
-from alertify.checks import mark_one_overdue
+from alertify.checks import mark_if_due, mark_one_overdue
 from alertify.config import settings
 from alertify.db.session import engine, session_factory
+from alertify.due import list_due, remove_due, sync_due
+from alertify.locks import (
+    MONITOR_LOCK_TTL,
+    SMTP_LOCK_TTL,
+    acquire_lock,
+    monitor_lock_key,
+    release_lock,
+    reminder_lock_key,
+    renew_lock,
+    report_lock_key,
+)
 from alertify.notifications.transport import Transport, default_transport
+from alertify.redis import ping_redis, redis_enabled
 from alertify.reminders import (
     claim_due_reminder,
     record_reminder_sent,
@@ -38,6 +51,15 @@ async def run_pass(now: datetime | None = None) -> int:
     A failure rolls that session back and propagates. Does not sleep.
     """
     moment = datetime.now(timezone.utc) if now is None else now
+    if redis_enabled() and await ping_redis():
+        try:
+            return await _run_pass_redis(moment)
+        except Exception:
+            logger.warning("Redis due scan failed; using Postgres")
+    return await _run_pass_postgres(moment)
+
+
+async def _run_pass_postgres(moment: datetime) -> int:
     marked_ids: list[uuid.UUID] = []
     while True:
         async with session_factory() as session:
@@ -52,13 +74,53 @@ async def run_pass(now: datetime | None = None) -> int:
                 await session.rollback()
                 raise
         marked_ids.append(monitor_id)
+    _log_marked(marked_ids)
+    return len(marked_ids)
+
+
+async def _run_pass_redis(moment: datetime) -> int:
+    """Claim due ids from Redis, confirm in Postgres, then mark down."""
+    marked_ids: list[uuid.UUID] = []
+    for monitor_id in await list_due(moment):
+        key = monitor_lock_key(monitor_id)
+        token = await acquire_lock(key, MONITOR_LOCK_TTL)
+        if token is None:
+            continue
+        try:
+            marked = await _mark_claimed(monitor_id, moment)
+        finally:
+            await release_lock(key, token)
+        if marked:
+            marked_ids.append(monitor_id)
+    _log_marked(marked_ids)
+    return len(marked_ids)
+
+
+async def _mark_claimed(monitor_id: uuid.UUID, moment: datetime) -> bool:
+    async with session_factory() as session:
+        try:
+            monitor, marked = await mark_if_due(session, monitor_id, moment)
+            if marked:
+                await session.commit()
+            else:
+                await session.rollback()
+        except Exception:
+            await session.rollback()
+            raise
+    if monitor is None:
+        await remove_due(monitor_id)
+        return False
+    await sync_due(monitor.id, monitor.next_expected_at, monitor.status)
+    return marked
+
+
+def _log_marked(marked_ids: list[uuid.UUID]) -> None:
     if marked_ids:
         logger.info(
             "marked %s monitors down: %s",
             len(marked_ids),
             [str(monitor_id) for monitor_id in marked_ids],
         )
-    return len(marked_ids)
 
 
 def _smtp_configured() -> bool:
@@ -97,88 +159,63 @@ async def run_report_pass(
             if email is None:
                 await session.rollback()
                 continue
-            outcome = await _send_claimed(session, email, sender)
+            outcome = await _send_with_lock(
+                session,
+                email,
+                sender,
+                redis_key=report_lock_key(email.workspace_id),
+                advisory_try=try_report_lock,
+                advisory_release=release_report_lock,
+                send=_send_claimed_body,
+            )
             if outcome == "sent":
                 return 1
             if outcome == "unconfigured":
                 return 0
 
 
-async def _send_claimed(session, email, sender: Transport) -> str:
-    """Release the row lock, send, then record. Returns sent, failed, or unconfigured.
-
-    The advisory lock is held on its own connection for the SMTP call. That
-    connection is not the session's connection, so committing the row lock
-    does not drop it.
-    """
-    async with engine.connect() as held:
-        acquired = await try_report_lock(held, email.workspace_id)
-        if not acquired:
-            await held.rollback()
-            await session.rollback()
-            return "busy"
-        await held.commit()
-        try:
-            await session.commit()
-            if not _smtp_configured():
-                logger.warning(
-                    "workspace report left unsent because smtp is not configured workspace_id=%s",
-                    email.workspace_id,
-                )
-                return "unconfigured"
-            await sender.send_mail(
-                host=settings.smtp_host.strip(),
-                port=settings.smtp_port,
-                username=settings.smtp_username,
-                password=settings.smtp_password,
-                sender=settings.smtp_from.strip(),
-                recipient=email.recipient,
-                subject=email.subject,
-                body=email.body,
-                html=email.html,
-                starttls=settings.smtp_starttls,
-            )
-            async with session_factory() as record_session:
-                await record_report_sent(
-                    record_session,
-                    email.workspace_id,
-                    email.period_key,
-                )
-                await record_session.commit()
-        except Exception:
-            await session.rollback()
-            logger.exception(
-                "workspace report send failed workspace_id=%s",
+async def _send_claimed_body(session, email, sender: Transport) -> str:
+    """Release the row lock, send, then record. Returns sent, failed, or unconfigured."""
+    try:
+        await session.commit()
+        if not _smtp_configured():
+            logger.warning(
+                "workspace report left unsent because smtp is not configured workspace_id=%s",
                 email.workspace_id,
             )
-            return "failed"
-        else:
-            logger.info(
-                "sent workspace report workspace_id=%s period=%s",
+            return "unconfigured"
+        await sender.send_mail(
+            host=settings.smtp_host.strip(),
+            port=settings.smtp_port,
+            username=settings.smtp_username,
+            password=settings.smtp_password,
+            sender=settings.smtp_from.strip(),
+            recipient=email.recipient,
+            subject=email.subject,
+            body=email.body,
+            html=email.html,
+            starttls=settings.smtp_starttls,
+        )
+        async with session_factory() as record_session:
+            await record_report_sent(
+                record_session,
                 email.workspace_id,
                 email.period_key,
             )
-            return "sent"
-        finally:
-            await _unlock_held(held, email.workspace_id)
-
-
-async def _unlock_held(held, workspace_id: uuid.UUID) -> None:
-    try:
-        await release_report_lock(held, workspace_id)
-        await held.commit()
+            await record_session.commit()
     except Exception:
+        await session.rollback()
         logger.exception(
-            "workspace report lock release failed workspace_id=%s",
-            workspace_id,
+            "workspace report send failed workspace_id=%s",
+            email.workspace_id,
         )
-        try:
-            await held.invalidate()
-        except Exception:
-            logger.exception(
-                "workspace report connection invalidate failed workspace_id=%s",
-                workspace_id,
-            )
+        return "failed"
+    logger.info(
+        "sent workspace report workspace_id=%s period=%s",
+        email.workspace_id,
+        email.period_key,
+    )
+    return "sent"
 
 
 async def run_reminder_pass(
@@ -215,85 +252,134 @@ async def run_reminder_pass(
             if email is None:
                 await session.rollback()
                 continue
-            outcome = await _send_reminder(session, email, sender)
+            outcome = await _send_with_lock(
+                session,
+                email,
+                sender,
+                redis_key=reminder_lock_key(email.workspace_id),
+                advisory_try=try_reminder_lock,
+                advisory_release=release_reminder_lock,
+                send=_send_reminder_body,
+            )
             if outcome == "sent":
                 return 1
             if outcome == "unconfigured":
                 return 0
 
 
-async def _send_reminder(session, email, sender: Transport) -> str:
-    """Release the row lock, send, then record. Returns sent, failed, or unconfigured.
+async def _send_reminder_body(session, email, sender: Transport) -> str:
+    """Release the row lock, send, then record. Returns sent, failed, or unconfigured."""
+    try:
+        await session.commit()
+        if not _smtp_configured():
+            logger.warning(
+                "down reminder left unsent because smtp is not configured workspace_id=%s",
+                email.workspace_id,
+            )
+            return "unconfigured"
+        await sender.send_mail(
+            host=settings.smtp_host.strip(),
+            port=settings.smtp_port,
+            username=settings.smtp_username,
+            password=settings.smtp_password,
+            sender=settings.smtp_from.strip(),
+            recipient=email.recipient,
+            subject=email.subject,
+            body=email.body,
+            html=email.html,
+            starttls=settings.smtp_starttls,
+        )
+        async with session_factory() as record_session:
+            await record_reminder_sent(
+                record_session,
+                email.workspace_id,
+                email.sent_at,
+            )
+            await record_session.commit()
+    except Exception:
+        await session.rollback()
+        logger.exception(
+            "down reminder send failed workspace_id=%s",
+            email.workspace_id,
+        )
+        return "failed"
+    logger.info(
+        "sent down reminder workspace_id=%s",
+        email.workspace_id,
+    )
+    return "sent"
 
-    The advisory lock is held on its own connection for the SMTP call. That
-    connection is not the session's connection, so committing the row lock
-    does not drop it.
-    """
+
+async def _send_with_lock(
+    session,
+    email,
+    sender: Transport,
+    *,
+    redis_key: str,
+    advisory_try: Callable[..., Awaitable[bool]],
+    advisory_release: Callable[..., Awaitable[None]],
+    send: Callable[..., Awaitable[str]],
+) -> str:
+    """Hold a Redis lock while Redis is up. Otherwise keep the advisory lock."""
+    if redis_enabled() and await ping_redis():
+        try:
+            token = await acquire_lock(redis_key, SMTP_LOCK_TTL)
+        except Exception:
+            logger.warning("Redis lock failed; using Postgres advisory lock")
+        else:
+            if token is None:
+                await session.rollback()
+                return "busy"
+            stop = asyncio.Event()
+            renew = asyncio.create_task(_renew_until(redis_key, token, stop))
+            try:
+                return await send(session, email, sender)
+            finally:
+                stop.set()
+                await renew
+                try:
+                    await release_lock(redis_key, token)
+                except Exception:
+                    logger.warning("Redis lock release failed")
     async with engine.connect() as held:
-        acquired = await try_reminder_lock(held, email.workspace_id)
+        acquired = await advisory_try(held, email.workspace_id)
         if not acquired:
             await held.rollback()
             await session.rollback()
             return "busy"
         await held.commit()
         try:
-            await session.commit()
-            if not _smtp_configured():
-                logger.warning(
-                    "down reminder left unsent because smtp is not configured workspace_id=%s",
-                    email.workspace_id,
-                )
-                return "unconfigured"
-            await sender.send_mail(
-                host=settings.smtp_host.strip(),
-                port=settings.smtp_port,
-                username=settings.smtp_username,
-                password=settings.smtp_password,
-                sender=settings.smtp_from.strip(),
-                recipient=email.recipient,
-                subject=email.subject,
-                body=email.body,
-                html=email.html,
-                starttls=settings.smtp_starttls,
-            )
-            async with session_factory() as record_session:
-                await record_reminder_sent(
-                    record_session,
-                    email.workspace_id,
-                    email.sent_at,
-                )
-                await record_session.commit()
-        except Exception:
-            await session.rollback()
-            logger.exception(
-                "down reminder send failed workspace_id=%s",
-                email.workspace_id,
-            )
-            return "failed"
-        else:
-            logger.info(
-                "sent down reminder workspace_id=%s",
-                email.workspace_id,
-            )
-            return "sent"
+            return await send(session, email, sender)
         finally:
-            await _unlock_reminder(held, email.workspace_id)
+            await _unlock_advisory(held, email.workspace_id, advisory_release)
 
 
-async def _unlock_reminder(held, workspace_id: uuid.UUID) -> None:
+async def _renew_until(key: str, token: str, stop: asyncio.Event) -> None:
+    interval = max(1, SMTP_LOCK_TTL // 3)
+    while not stop.is_set():
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=interval)
+        except TimeoutError:
+            try:
+                await renew_lock(key, token, SMTP_LOCK_TTL)
+            except Exception:
+                logger.warning("Redis lock renew failed")
+
+
+async def _unlock_advisory(held, workspace_id: uuid.UUID, release) -> None:
     try:
-        await release_reminder_lock(held, workspace_id)
+        await release(held, workspace_id)
         await held.commit()
     except Exception:
         logger.exception(
-            "down reminder lock release failed workspace_id=%s",
+            "advisory lock release failed workspace_id=%s",
             workspace_id,
         )
         try:
             await held.invalidate()
         except Exception:
             logger.exception(
-                "down reminder connection invalidate failed workspace_id=%s",
+                "advisory lock connection invalidate failed workspace_id=%s",
                 workspace_id,
             )
 
