@@ -17,8 +17,10 @@ cp .env.example .env
 
 Put a random `AUTH_SECRET` of at least 32 characters in `.env`. Leave the other keys empty until you use that integration. `.env` stays on your machine.
 
+Redis is optional until `REDIS_URL` is set. Leave that value empty to keep the current in-process limits and Postgres polling.
+
 ```bash
-docker compose up -d postgres
+docker compose up -d postgres redis
 alembic upgrade head
 uvicorn services.api.main:app --reload
 ```

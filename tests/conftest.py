@@ -19,6 +19,9 @@ _ADMIN_URL = "postgresql://alertify:alertify@localhost:5432/alertify"
 _TEST_DATABASE_NAME = "alertify_test"
 
 os.environ["DATABASE_URL"] = TEST_DATABASE_URL
+# Empty REDIS_URL keeps the suite on in-process limits and Postgres polling.
+# Set this before alertify.config is imported.
+os.environ["REDIS_URL"] = ""
 os.environ["AUTH_SECRET"] = "test-only-auth-secret-do-not-use-prod"
 os.environ["AUTH_COOKIE_NAME"] = "alertify_session"
 os.environ["AUTH_TOKEN_TTL_SECONDS"] = "1209600"
