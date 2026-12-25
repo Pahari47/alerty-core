@@ -7,17 +7,23 @@ The token is in the path, so the access log would store it. The app itself
 must not log the token or a ping body.
 """
 
+import uuid
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from fastapi import FastAPI, Request
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi.responses import PlainTextResponse
 from starlette.convertors import Convertor, register_url_convertor
 
 from alertify.config import settings
+from alertify.due import sync_due
 from alertify.http import client_ip, docs_kwargs
 from alertify.db.models.enums import PingKind
+from alertify.db.models.identity import Workspace
+from alertify.db.models.monitoring import Monitor
 from alertify.db.session import session_factory
 from alertify.monitors.errors import InvalidMonitor, SlugConflict
 from alertify.monitors.slug import is_legal_slug
@@ -41,7 +47,17 @@ from alertify.pings.redis_limit import RedisRateLimiter, hash_limit_secret
 from alertify.plans import PlanLimit
 from alertify.redis import redis_enabled
 
-_PingWrite = Callable[[AsyncSession], Awaitable[bool]]
+@dataclass(frozen=True)
+class _DueSnapshot:
+    """Committed monitor fields needed to update the due set. No secrets."""
+
+    created: bool
+    monitor_id: uuid.UUID
+    next_expected_at: datetime | None
+    status: str
+
+
+_PingWrite = Callable[[AsyncSession], Awaitable[_DueSnapshot]]
 
 
 class _ExitSegment(Convertor[str]):
@@ -240,8 +256,9 @@ async def _slug_allowed(
     except InvalidRid:
         return PlainTextResponse("Invalid rid\n", status_code=400)
     body = await _read_body(request)
-    return await _in_session(
-        lambda session: record_slug_ping(
+
+    async def _record_slug(session: AsyncSession) -> _DueSnapshot:
+        created = await record_slug_ping(
             session,
             key,
             slug,
@@ -253,7 +270,10 @@ async def _slug_allowed(
             method=request.method,
             create=_wants_create(request),
         )
-    )
+        monitor = await _slug_monitor(session, key, slug)
+        return _snapshot(monitor, created=created)
+
+    return await _in_session(_record_slug)
 
 
 async def _exit_or_slug(
@@ -268,8 +288,9 @@ async def _exit_or_slug(
     except InvalidRid:
         return PlainTextResponse("Invalid rid\n", status_code=400)
     body = await _read_body(request)
-    return await _in_session(
-        lambda session: record_exit_or_slug(
+
+    async def _record_exit(session: AsyncSession) -> _DueSnapshot:
+        created = await record_exit_or_slug(
             session,
             secret,
             segment,
@@ -280,7 +301,12 @@ async def _exit_or_slug(
             method=request.method,
             create=_wants_create(request),
         )
-    )
+        monitor = await session.scalar(select(Monitor).where(Monitor.ping_token == secret))
+        if monitor is None:
+            monitor = await _slug_monitor(session, secret, segment)
+        return _snapshot(monitor, created=created)
+
+    return await _in_session(_record_exit)
 
 
 def _wants_create(request: Request) -> bool:
@@ -351,9 +377,9 @@ async def _accept(
         return PlainTextResponse("Invalid rid\n", status_code=400)
     body = await _read_body(request)
 
-    async def _record_token(session: AsyncSession) -> bool:
+    async def _record_token(session: AsyncSession) -> _DueSnapshot:
         # HEAD stays HEAD. record_ping rejects it when only_post is set.
-        await record_ping(
+        monitor = await record_ping(
             session,
             token,
             kind,
@@ -363,16 +389,16 @@ async def _accept(
             exit_code=exit_code,
             method=request.method,
         )
-        return False
+        return _snapshot(monitor, created=False)
 
     return await _in_session(_record_token)
 
 
 async def _in_session(work: _PingWrite) -> PlainTextResponse:
-    """Commit one ping write. Map domain errors to plain text."""
+    """Commit one ping write, then sync the due set. Map domain errors to plain text."""
     async with session_factory() as session:
         try:
-            created = await work(session)
+            snapshot = await work(session)
             await session.commit()
         except Exception as exc:
             await session.rollback()
@@ -380,7 +406,33 @@ async def _in_session(work: _PingWrite) -> PlainTextResponse:
             if response is None:
                 raise
             return response
-    return PlainTextResponse("ok\n", status_code=201 if created else 200)
+    await sync_due(snapshot.monitor_id, snapshot.next_expected_at, snapshot.status)
+    return PlainTextResponse("ok\n", status_code=201 if snapshot.created else 200)
+
+
+def _snapshot(monitor: Monitor, *, created: bool) -> _DueSnapshot:
+    return _DueSnapshot(
+        created=created,
+        monitor_id=monitor.id,
+        next_expected_at=monitor.next_expected_at,
+        status=monitor.status,
+    )
+
+
+async def _slug_monitor(session: AsyncSession, ping_key: str, slug: str) -> Monitor:
+    """The monitor just written for this slug. The ping key is not logged."""
+    workspace_id = await session.scalar(select(Workspace.id).where(Workspace.ping_key == ping_key))
+    if workspace_id is None:
+        raise RuntimeError("slug ping committed without a workspace")
+    monitor = await session.scalar(
+        select(Monitor).where(
+            Monitor.workspace_id == workspace_id,
+            Monitor.slug == slug,
+        )
+    )
+    if monitor is None:
+        raise RuntimeError("slug ping committed without a monitor")
+    return monitor
 
 
 def _plain_error(exc: Exception) -> PlainTextResponse | None:
