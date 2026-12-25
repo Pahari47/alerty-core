@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from alertify.db.models.delivery import Event, Notification
 from alertify.db.models.enums import EventType, NotificationStatus
 from alertify.db.models.monitoring import Monitor
-from alertify.redis import get_redis, redis_enabled
+from alertify.redis import get_blocking_redis, get_redis, redis_enabled
 
 EVENTS_KEY = "alerty:events"
 NOTIFICATIONS_KEY = "alerty:notifications"
@@ -83,7 +83,7 @@ async def wait_event_id(timeout_seconds: int) -> uuid.UUID | None:
         raise ValueError("timeout_seconds must be at least 1")
     if not redis_enabled():
         return None
-    client = await get_redis()
+    client = await get_blocking_redis()
     if client is None:
         return None
     item = await client.brpop(EVENTS_KEY, timeout=timeout_seconds)
