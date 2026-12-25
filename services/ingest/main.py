@@ -37,7 +37,9 @@ from alertify.pings import (
     record_slug_ping,
 )
 from alertify.pings.body import decode_body
+from alertify.pings.redis_limit import RedisRateLimiter, hash_limit_secret
 from alertify.plans import PlanLimit
+from alertify.redis import redis_enabled
 
 _PingWrite = Callable[[AsyncSession], Awaitable[bool]]
 
@@ -70,6 +72,18 @@ app.state.limiter = PingRateLimiter(
 )
 app.state.process_limiter = PingRateLimiter(per_minute=2000, burst=100)
 app.state.ip_limiter = PingRateLimiter(per_minute=300, burst=40)
+
+_redis_process_limiter = RedisRateLimiter(
+    redis_key="ingest:rl:process",
+    per_minute=2000,
+    burst=100,
+)
+_redis_ip_limiter = RedisRateLimiter(prefix="ingest:rl:ip:", per_minute=300, burst=40)
+_redis_secret_limiter = RedisRateLimiter(
+    prefix="ingest:rl:secret:",
+    per_minute=settings.ping_rate_limit_per_minute,
+    burst=settings.ping_rate_limit_burst,
+)
 
 
 @app.get("/health")
@@ -129,7 +143,7 @@ async def slug_fail(key: str, slug: str, request: Request) -> PlainTextResponse:
 @app.post("/ping/{token}/")
 async def ping_empty(token: str, request: Request) -> PlainTextResponse:
     """An empty exit-code segment is rejected before rid and the token lookup."""
-    limited = _limit_ping(request, token)
+    limited = await _limit_ping(request, token)
     if limited is not None:
         return limited
     return PlainTextResponse("Invalid exit code\n", status_code=400)
@@ -140,7 +154,7 @@ async def ping_empty(token: str, request: Request) -> PlainTextResponse:
 @app.post("/ping/{key}/{slug}/")
 async def slug_empty(key: str, slug: str, request: Request) -> PlainTextResponse:
     """An empty exit-code segment on a slug URL is rejected before lookup."""
-    limited = _limit_ping(request, key)
+    limited = await _limit_ping(request, key)
     if limited is not None:
         return limited
     return PlainTextResponse("Invalid exit code\n", status_code=400)
@@ -151,7 +165,7 @@ async def slug_empty(key: str, slug: str, request: Request) -> PlainTextResponse
 @app.post("/ping/{key}/{slug}/{code:exit}")
 async def slug_exit(key: str, slug: str, code: str, request: Request) -> PlainTextResponse:
     """Record an exit-code ping for a slug. Rate limit, then the slug, then the code."""
-    limited = _limit_ping(request, key)
+    limited = await _limit_ping(request, key)
     if limited is not None:
         return limited
     if not is_legal_slug(slug):
@@ -176,7 +190,7 @@ async def ping_exit(token: str, code: str, request: Request) -> PlainTextRespons
     that is a ping key is a slug success ping, even when the segment is a
     number. ``start``, ``fail``, and ``log`` are not this route.
     """
-    limited = _limit_ping(request, token)
+    limited = await _limit_ping(request, token)
     if limited is not None:
         return limited
     try:
@@ -204,7 +218,7 @@ async def _slug_entry(
     request: Request,
 ) -> PlainTextResponse:
     """Rate-limit, reject an illegal slug, then record. The key is the limit bucket."""
-    limited = _limit_ping(request, key)
+    limited = await _limit_ping(request, key)
     if limited is not None:
         return limited
     if not is_legal_slug(slug):
@@ -275,36 +289,52 @@ def _wants_create(request: Request) -> bool:
 
 
 async def _record(token: str, kind: PingKind, request: Request) -> PlainTextResponse:
-    limited = _limit_ping(request, token)
+    limited = await _limit_ping(request, token)
     if limited is not None:
         return limited
     return await _accept(token, kind, request)
 
 
-def _limit_ping(request: Request, secret: str) -> PlainTextResponse | None:
+async def _limit_ping(request: Request, secret: str) -> PlainTextResponse | None:
     """Process, then client IP, then the ping secret. Health does not call this.
 
     A denial is plain text and does not open a database session. The secret
     bucket is still spent when a later check rejects ``rid`` or the exit code.
+    Redis, when enabled, is shared across ingest processes. A Redis error
+    allows the ping.
     """
+    if redis_enabled():
+        return await _limit_ping_redis(request, secret)
     process = app.state.process_limiter
     if not process.allow("ingest"):
-        return _too_many(process, "ingest")
+        return _too_many(process.retry_after("ingest"))
     addresses = app.state.ip_limiter
     ip = client_ip(request)
     if not addresses.allow(ip):
-        return _too_many(addresses, ip)
+        return _too_many(addresses.retry_after(ip))
     secrets = app.state.limiter
     if not secrets.allow(secret):
-        return _too_many(secrets, secret)
+        return _too_many(secrets.retry_after(secret))
     return None
 
 
-def _too_many(limiter: PingRateLimiter, key: str) -> PlainTextResponse:
+async def _limit_ping_redis(request: Request, secret: str) -> PlainTextResponse | None:
+    if not await _redis_process_limiter.allow(""):
+        return _too_many(await _redis_process_limiter.retry_after(""))
+    ip = client_ip(request)
+    if not await _redis_ip_limiter.allow(ip):
+        return _too_many(await _redis_ip_limiter.retry_after(ip))
+    hashed = hash_limit_secret(secret)
+    if not await _redis_secret_limiter.allow(hashed):
+        return _too_many(await _redis_secret_limiter.retry_after(hashed))
+    return None
+
+
+def _too_many(retry_after: int) -> PlainTextResponse:
     return PlainTextResponse(
         "Too many pings\n",
         status_code=429,
-        headers={"Retry-After": str(limiter.retry_after(key))},
+        headers={"Retry-After": str(retry_after)},
     )
 
 

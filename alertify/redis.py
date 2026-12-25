@@ -22,7 +22,11 @@ async def get_redis() -> Redis | None:
     if not redis_enabled():
         return None
     if _client is None:
-        _client = Redis.from_url(settings.redis_url.strip())
+        _client = Redis.from_url(
+            settings.redis_url.strip(),
+            socket_connect_timeout=2,
+            socket_timeout=2,
+        )
     return _client
 
 
