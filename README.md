@@ -17,7 +17,7 @@ cp .env.example .env
 
 Put a random `AUTH_SECRET` of at least 32 characters in `.env`. Leave the other keys empty until you use that integration. `.env` stays on your machine.
 
-Redis is optional until `REDIS_URL` is set. Leave that value empty to keep the current in-process limits and Postgres polling.
+Redis is optional until `REDIS_URL` is set. Leave that value empty to keep the current in-process limits and Postgres polling. When it is set, ingest limits, due-monitor claims, and alert delivery use Redis. Postgres still stores pings, events, and notifications. If Redis is down, the worker and the forwarder fall back to Postgres.
 
 ```bash
 docker compose up -d postgres redis
