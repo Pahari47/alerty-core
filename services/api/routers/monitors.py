@@ -13,6 +13,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from alertify.auth.service import AuthContext
 from alertify.badges import links_for_monitors
+from alertify.db.session import session_factory
+from alertify.delivery_queue import publish_unprocessed_alerts
+from alertify.due import remove_due, sync_due
+from alertify.redis import redis_enabled
 from alertify.db.models.enums import PingKind
 from alertify.db.models.identity import Workspace
 from alertify.db.models.monitoring import Monitor
@@ -112,6 +116,7 @@ async def create_monitor_route(
         reveal_secrets=True,
     )
     await session.commit()
+    await _sync_due(monitor)
     return response
 
 
@@ -216,6 +221,7 @@ async def update_monitor_route(
         reveal_secrets=True,
     )
     await session.commit()
+    await _sync_due(monitor)
     return response
 
 
@@ -230,6 +236,7 @@ async def delete_monitor_route(
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
     await session.commit()
+    await remove_due(monitor_id)
     return Response(status_code=204)
 
 
@@ -260,6 +267,7 @@ async def clone_monitor_route(
         reveal_secrets=True,
     )
     await session.commit()
+    await _sync_due(monitor)
     return response
 
 
@@ -287,6 +295,7 @@ async def pause_monitor_route(
         reveal_secrets=True,
     )
     await session.commit()
+    await _sync_due(monitor)
     return response
 
 
@@ -328,6 +337,8 @@ async def test_ping_route(
         reveal_secrets=True,
     )
     await session.commit()
+    await _sync_due(monitor)
+    await _publish_alerts(monitor.id)
     return response
 
 
@@ -355,6 +366,7 @@ async def resume_monitor_route(
         reveal_secrets=True,
     )
     await session.commit()
+    await _sync_due(monitor)
     return response
 
 
@@ -383,6 +395,7 @@ async def replace_monitor_channels_route(
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
     await session.commit()
+    await _sync_due(monitor)
     return response
 
 
@@ -411,7 +424,24 @@ async def replace_monitor_groups_route(
     except _DOMAIN_ERRORS as exc:
         _raise_domain(exc)
     await session.commit()
+    await _sync_due(monitor)
     return response
+
+
+async def _sync_due(monitor: Monitor) -> None:
+    """Update the due set from the committed row. Redis errors do not fail the request."""
+    await sync_due(monitor.id, monitor.next_expected_at, monitor.status)
+
+
+async def _publish_alerts(monitor_id: UUID) -> None:
+    """LPUSH a recovery event after the test ping commit. Redis errors do not fail the request."""
+    if not redis_enabled():
+        return
+    try:
+        async with session_factory() as session:
+            await publish_unprocessed_alerts(session, monitor_id)
+    except Exception:
+        return
 
 
 async def _monitor_response(

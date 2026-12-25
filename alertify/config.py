@@ -21,6 +21,9 @@ class Settings(BaseSettings):
         "http://127.0.0.1:3000",
     ]
     database_url: str = "postgresql+asyncpg://alertify:alertify@localhost:5432/alertify"
+    # Empty means Redis is disabled. In-process limits and Postgres polling stay in use.
+    # repr is off so a settings dump cannot print a password in the URL.
+    redis_url: str = Field(default="", repr=False)
     # No default: a missing or short secret must fail at startup.
     auth_secret: str = Field(min_length=32)
     auth_cookie_name: str = "alertify_session"

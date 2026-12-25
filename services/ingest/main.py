@@ -7,18 +7,25 @@ The token is in the path, so the access log would store it. The app itself
 must not log the token or a ping body.
 """
 
+import uuid
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from fastapi import FastAPI, Request
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi.responses import PlainTextResponse
 from starlette.convertors import Convertor, register_url_convertor
 
 from alertify.config import settings
+from alertify.db.session import session_factory
+from alertify.delivery_queue import publish_unprocessed_alerts
+from alertify.due import sync_due
 from alertify.http import client_ip, docs_kwargs
 from alertify.db.models.enums import PingKind
-from alertify.db.session import session_factory
+from alertify.db.models.identity import Workspace
+from alertify.db.models.monitoring import Monitor
 from alertify.monitors.errors import InvalidMonitor, SlugConflict
 from alertify.monitors.slug import is_legal_slug
 from alertify.pings import (
@@ -37,9 +44,21 @@ from alertify.pings import (
     record_slug_ping,
 )
 from alertify.pings.body import decode_body
+from alertify.pings.redis_limit import RedisRateLimiter, hash_limit_secret
 from alertify.plans import PlanLimit
+from alertify.redis import redis_enabled
 
-_PingWrite = Callable[[AsyncSession], Awaitable[bool]]
+@dataclass(frozen=True)
+class _DueSnapshot:
+    """Committed monitor fields needed to update the due set. No secrets."""
+
+    created: bool
+    monitor_id: uuid.UUID
+    next_expected_at: datetime | None
+    status: str
+
+
+_PingWrite = Callable[[AsyncSession], Awaitable[_DueSnapshot]]
 
 
 class _ExitSegment(Convertor[str]):
@@ -70,6 +89,18 @@ app.state.limiter = PingRateLimiter(
 )
 app.state.process_limiter = PingRateLimiter(per_minute=2000, burst=100)
 app.state.ip_limiter = PingRateLimiter(per_minute=300, burst=40)
+
+_redis_process_limiter = RedisRateLimiter(
+    redis_key="ingest:rl:process",
+    per_minute=2000,
+    burst=100,
+)
+_redis_ip_limiter = RedisRateLimiter(prefix="ingest:rl:ip:", per_minute=300, burst=40)
+_redis_secret_limiter = RedisRateLimiter(
+    prefix="ingest:rl:secret:",
+    per_minute=settings.ping_rate_limit_per_minute,
+    burst=settings.ping_rate_limit_burst,
+)
 
 
 @app.get("/health")
@@ -129,7 +160,7 @@ async def slug_fail(key: str, slug: str, request: Request) -> PlainTextResponse:
 @app.post("/ping/{token}/")
 async def ping_empty(token: str, request: Request) -> PlainTextResponse:
     """An empty exit-code segment is rejected before rid and the token lookup."""
-    limited = _limit_ping(request, token)
+    limited = await _limit_ping(request, token)
     if limited is not None:
         return limited
     return PlainTextResponse("Invalid exit code\n", status_code=400)
@@ -140,7 +171,7 @@ async def ping_empty(token: str, request: Request) -> PlainTextResponse:
 @app.post("/ping/{key}/{slug}/")
 async def slug_empty(key: str, slug: str, request: Request) -> PlainTextResponse:
     """An empty exit-code segment on a slug URL is rejected before lookup."""
-    limited = _limit_ping(request, key)
+    limited = await _limit_ping(request, key)
     if limited is not None:
         return limited
     return PlainTextResponse("Invalid exit code\n", status_code=400)
@@ -151,7 +182,7 @@ async def slug_empty(key: str, slug: str, request: Request) -> PlainTextResponse
 @app.post("/ping/{key}/{slug}/{code:exit}")
 async def slug_exit(key: str, slug: str, code: str, request: Request) -> PlainTextResponse:
     """Record an exit-code ping for a slug. Rate limit, then the slug, then the code."""
-    limited = _limit_ping(request, key)
+    limited = await _limit_ping(request, key)
     if limited is not None:
         return limited
     if not is_legal_slug(slug):
@@ -176,7 +207,7 @@ async def ping_exit(token: str, code: str, request: Request) -> PlainTextRespons
     that is a ping key is a slug success ping, even when the segment is a
     number. ``start``, ``fail``, and ``log`` are not this route.
     """
-    limited = _limit_ping(request, token)
+    limited = await _limit_ping(request, token)
     if limited is not None:
         return limited
     try:
@@ -204,7 +235,7 @@ async def _slug_entry(
     request: Request,
 ) -> PlainTextResponse:
     """Rate-limit, reject an illegal slug, then record. The key is the limit bucket."""
-    limited = _limit_ping(request, key)
+    limited = await _limit_ping(request, key)
     if limited is not None:
         return limited
     if not is_legal_slug(slug):
@@ -226,8 +257,9 @@ async def _slug_allowed(
     except InvalidRid:
         return PlainTextResponse("Invalid rid\n", status_code=400)
     body = await _read_body(request)
-    return await _in_session(
-        lambda session: record_slug_ping(
+
+    async def _record_slug(session: AsyncSession) -> _DueSnapshot:
+        created = await record_slug_ping(
             session,
             key,
             slug,
@@ -239,7 +271,10 @@ async def _slug_allowed(
             method=request.method,
             create=_wants_create(request),
         )
-    )
+        monitor = await _slug_monitor(session, key, slug)
+        return _snapshot(monitor, created=created)
+
+    return await _in_session(_record_slug)
 
 
 async def _exit_or_slug(
@@ -254,8 +289,9 @@ async def _exit_or_slug(
     except InvalidRid:
         return PlainTextResponse("Invalid rid\n", status_code=400)
     body = await _read_body(request)
-    return await _in_session(
-        lambda session: record_exit_or_slug(
+
+    async def _record_exit(session: AsyncSession) -> _DueSnapshot:
+        created = await record_exit_or_slug(
             session,
             secret,
             segment,
@@ -266,7 +302,12 @@ async def _exit_or_slug(
             method=request.method,
             create=_wants_create(request),
         )
-    )
+        monitor = await session.scalar(select(Monitor).where(Monitor.ping_token == secret))
+        if monitor is None:
+            monitor = await _slug_monitor(session, secret, segment)
+        return _snapshot(monitor, created=created)
+
+    return await _in_session(_record_exit)
 
 
 def _wants_create(request: Request) -> bool:
@@ -275,36 +316,52 @@ def _wants_create(request: Request) -> bool:
 
 
 async def _record(token: str, kind: PingKind, request: Request) -> PlainTextResponse:
-    limited = _limit_ping(request, token)
+    limited = await _limit_ping(request, token)
     if limited is not None:
         return limited
     return await _accept(token, kind, request)
 
 
-def _limit_ping(request: Request, secret: str) -> PlainTextResponse | None:
+async def _limit_ping(request: Request, secret: str) -> PlainTextResponse | None:
     """Process, then client IP, then the ping secret. Health does not call this.
 
     A denial is plain text and does not open a database session. The secret
     bucket is still spent when a later check rejects ``rid`` or the exit code.
+    Redis, when enabled, is shared across ingest processes. A Redis error
+    allows the ping.
     """
+    if redis_enabled():
+        return await _limit_ping_redis(request, secret)
     process = app.state.process_limiter
     if not process.allow("ingest"):
-        return _too_many(process, "ingest")
+        return _too_many(process.retry_after("ingest"))
     addresses = app.state.ip_limiter
     ip = client_ip(request)
     if not addresses.allow(ip):
-        return _too_many(addresses, ip)
+        return _too_many(addresses.retry_after(ip))
     secrets = app.state.limiter
     if not secrets.allow(secret):
-        return _too_many(secrets, secret)
+        return _too_many(secrets.retry_after(secret))
     return None
 
 
-def _too_many(limiter: PingRateLimiter, key: str) -> PlainTextResponse:
+async def _limit_ping_redis(request: Request, secret: str) -> PlainTextResponse | None:
+    if not await _redis_process_limiter.allow(""):
+        return _too_many(await _redis_process_limiter.retry_after(""))
+    ip = client_ip(request)
+    if not await _redis_ip_limiter.allow(ip):
+        return _too_many(await _redis_ip_limiter.retry_after(ip))
+    hashed = hash_limit_secret(secret)
+    if not await _redis_secret_limiter.allow(hashed):
+        return _too_many(await _redis_secret_limiter.retry_after(hashed))
+    return None
+
+
+def _too_many(retry_after: int) -> PlainTextResponse:
     return PlainTextResponse(
         "Too many pings\n",
         status_code=429,
-        headers={"Retry-After": str(limiter.retry_after(key))},
+        headers={"Retry-After": str(retry_after)},
     )
 
 
@@ -321,9 +378,9 @@ async def _accept(
         return PlainTextResponse("Invalid rid\n", status_code=400)
     body = await _read_body(request)
 
-    async def _record_token(session: AsyncSession) -> bool:
+    async def _record_token(session: AsyncSession) -> _DueSnapshot:
         # HEAD stays HEAD. record_ping rejects it when only_post is set.
-        await record_ping(
+        monitor = await record_ping(
             session,
             token,
             kind,
@@ -333,16 +390,16 @@ async def _accept(
             exit_code=exit_code,
             method=request.method,
         )
-        return False
+        return _snapshot(monitor, created=False)
 
     return await _in_session(_record_token)
 
 
 async def _in_session(work: _PingWrite) -> PlainTextResponse:
-    """Commit one ping write. Map domain errors to plain text."""
+    """Commit one ping write, then sync the due set. Map domain errors to plain text."""
     async with session_factory() as session:
         try:
-            created = await work(session)
+            snapshot = await work(session)
             await session.commit()
         except Exception as exc:
             await session.rollback()
@@ -350,7 +407,45 @@ async def _in_session(work: _PingWrite) -> PlainTextResponse:
             if response is None:
                 raise
             return response
-    return PlainTextResponse("ok\n", status_code=201 if created else 200)
+    await sync_due(snapshot.monitor_id, snapshot.next_expected_at, snapshot.status)
+    await _publish_alerts(snapshot.monitor_id)
+    return PlainTextResponse("ok\n", status_code=201 if snapshot.created else 200)
+
+
+async def _publish_alerts(monitor_id: uuid.UUID) -> None:
+    """LPUSH unprocessed alert events after the ping commit. Redis errors do not fail the ping."""
+    if not redis_enabled():
+        return
+    try:
+        async with session_factory() as session:
+            await publish_unprocessed_alerts(session, monitor_id)
+    except Exception:
+        return
+
+
+def _snapshot(monitor: Monitor, *, created: bool) -> _DueSnapshot:
+    return _DueSnapshot(
+        created=created,
+        monitor_id=monitor.id,
+        next_expected_at=monitor.next_expected_at,
+        status=monitor.status,
+    )
+
+
+async def _slug_monitor(session: AsyncSession, ping_key: str, slug: str) -> Monitor:
+    """The monitor just written for this slug. The ping key is not logged."""
+    workspace_id = await session.scalar(select(Workspace.id).where(Workspace.ping_key == ping_key))
+    if workspace_id is None:
+        raise RuntimeError("slug ping committed without a workspace")
+    monitor = await session.scalar(
+        select(Monitor).where(
+            Monitor.workspace_id == workspace_id,
+            Monitor.slug == slug,
+        )
+    )
+    if monitor is None:
+        raise RuntimeError("slug ping committed without a monitor")
+    return monitor
 
 
 def _plain_error(exc: Exception) -> PlainTextResponse | None:
