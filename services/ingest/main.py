@@ -19,12 +19,13 @@ from fastapi.responses import PlainTextResponse
 from starlette.convertors import Convertor, register_url_convertor
 
 from alertify.config import settings
+from alertify.db.session import session_factory
+from alertify.delivery_queue import publish_unprocessed_alerts
 from alertify.due import sync_due
 from alertify.http import client_ip, docs_kwargs
 from alertify.db.models.enums import PingKind
 from alertify.db.models.identity import Workspace
 from alertify.db.models.monitoring import Monitor
-from alertify.db.session import session_factory
 from alertify.monitors.errors import InvalidMonitor, SlugConflict
 from alertify.monitors.slug import is_legal_slug
 from alertify.pings import (
@@ -407,7 +408,19 @@ async def _in_session(work: _PingWrite) -> PlainTextResponse:
                 raise
             return response
     await sync_due(snapshot.monitor_id, snapshot.next_expected_at, snapshot.status)
+    await _publish_alerts(snapshot.monitor_id)
     return PlainTextResponse("ok\n", status_code=201 if snapshot.created else 200)
+
+
+async def _publish_alerts(monitor_id: uuid.UUID) -> None:
+    """LPUSH unprocessed alert events after the ping commit. Redis errors do not fail the ping."""
+    if not redis_enabled():
+        return
+    try:
+        async with session_factory() as session:
+            await publish_unprocessed_alerts(session, monitor_id)
+    except Exception:
+        return
 
 
 def _snapshot(monitor: Monitor, *, created: bool) -> _DueSnapshot:

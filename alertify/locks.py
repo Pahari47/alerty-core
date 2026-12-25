@@ -41,6 +41,14 @@ def reminder_lock_key(workspace_id: uuid.UUID) -> str:
     return f"alerty:lock:reminder:{workspace_id}"
 
 
+def event_lock_key(event_id: uuid.UUID) -> str:
+    return f"alerty:lock:event:{event_id}"
+
+
+def notification_lock_key(notification_id: uuid.UUID) -> str:
+    return f"alerty:lock:notification:{notification_id}"
+
+
 async def acquire_lock(key: str, ttl_seconds: int) -> str | None:
     """Take the lock. Returns the token, or None when the key is already held."""
     if ttl_seconds < 1:

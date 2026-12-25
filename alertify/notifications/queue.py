@@ -67,6 +67,44 @@ async def enqueue_one(session: AsyncSession, now: datetime) -> Event | None:
     )
     if event is None:
         return None
+    return await _enqueue_locked_event(session, event, moment)
+
+
+async def enqueue_by_id(
+    session: AsyncSession,
+    event_id: uuid.UUID,
+    now: datetime,
+) -> Event | None:
+    """Lock one event by id and insert its notifications when it still needs them.
+
+    Missing or already processed events are returned unchanged, or None when
+    the row is gone. An event that already has notifications is left as it is.
+    Does not commit.
+    """
+    moment = _require_aware(now)
+    event = await session.scalar(
+        select(Event)
+        .where(Event.id == event_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if event is None:
+        return None
+    if event.processed_at is not None or event.type not in _DELIVERABLE:
+        return event
+    already = await session.scalar(
+        select(Notification.id).where(Notification.event_id == event.id).limit(1)
+    )
+    if already is not None:
+        return event
+    return await _enqueue_locked_event(session, event, moment)
+
+
+async def _enqueue_locked_event(
+    session: AsyncSession,
+    event: Event,
+    now: datetime,
+) -> Event:
     channels = await channels_for_alert(session, event.workspace_id, event.monitor_id)
     if event.type == EventType.MONITOR_RECOVERED.value:
         channels = [
@@ -75,7 +113,7 @@ async def enqueue_one(session: AsyncSession, now: datetime) -> Event | None:
             if channel.alert_mode == AlertMode.DOWN_AND_RECOVERY.value
         ]
     if not channels:
-        event.processed_at = moment
+        event.processed_at = now
         await session.flush()
         return event
     for channel in channels:
@@ -128,7 +166,46 @@ async def deliver_one(
     )
     if notification is None:
         return None
+    return await _deliver_locked(session, notification, moment, sender, max_attempts)
 
+
+async def deliver_by_id(
+    session: AsyncSession,
+    notification_id: uuid.UUID,
+    now: datetime,
+    *,
+    sender: Sender,
+    max_attempts: int = 5,
+) -> Notification | None:
+    """Lock one notification by id and deliver it when it is still due.
+
+    Returns None when the row is missing, not pending, or not yet due.
+    Does not commit.
+    """
+    moment = _require_aware(now)
+    notification = await session.scalar(
+        select(Notification)
+        .where(Notification.id == notification_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if notification is None:
+        return None
+    if notification.status != NotificationStatus.PENDING.value:
+        return None
+    due_at = notification.next_attempt_at
+    if due_at is not None and due_at > moment:
+        return None
+    return await _deliver_locked(session, notification, moment, sender, max_attempts)
+
+
+async def _deliver_locked(
+    session: AsyncSession,
+    notification: Notification,
+    moment: datetime,
+    sender: Sender,
+    max_attempts: int,
+) -> Notification:
     channel = await _scoped(session, Channel, notification.channel_id, notification.workspace_id)
     event = await _scoped(session, Event, notification.event_id, notification.workspace_id)
     monitor = None

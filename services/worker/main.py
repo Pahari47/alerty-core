@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from alertify.checks import mark_if_due, mark_one_overdue
 from alertify.config import settings
 from alertify.db.session import engine, session_factory
+from alertify.delivery_queue import publish_unprocessed_alerts
 from alertify.due import list_due, remove_due, sync_due
 from alertify.locks import (
     MONITOR_LOCK_TTL,
@@ -73,6 +74,7 @@ async def _run_pass_postgres(moment: datetime) -> int:
             except Exception:
                 await session.rollback()
                 raise
+        await _publish_alerts(monitor_id)
         marked_ids.append(monitor_id)
     _log_marked(marked_ids)
     return len(marked_ids)
@@ -111,7 +113,20 @@ async def _mark_claimed(monitor_id: uuid.UUID, moment: datetime) -> bool:
         await remove_due(monitor_id)
         return False
     await sync_due(monitor.id, monitor.next_expected_at, monitor.status)
+    if marked:
+        await _publish_alerts(monitor.id)
     return marked
+
+
+async def _publish_alerts(monitor_id: uuid.UUID) -> None:
+    """LPUSH the down event after commit. Redis errors do not undo the mark."""
+    if not redis_enabled():
+        return
+    try:
+        async with session_factory() as session:
+            await publish_unprocessed_alerts(session, monitor_id)
+    except Exception:
+        return
 
 
 def _log_marked(marked_ids: list[uuid.UUID]) -> None:
