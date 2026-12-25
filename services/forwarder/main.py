@@ -7,6 +7,7 @@ Run it from backend-alertify as:
 
 import asyncio
 import logging
+import time
 import uuid
 from datetime import datetime, timezone
 
@@ -32,6 +33,7 @@ from alertify.locks import (
 )
 from alertify.notifications import default_sender, deliver_by_id, deliver_one, enqueue_by_id, enqueue_one
 from alertify.notifications.queue import Sender
+from alertify.rebuild import rebuild_queues
 from alertify.redis import ping_redis, redis_enabled
 
 logger = logging.getLogger(__name__)
@@ -39,6 +41,7 @@ logger = logging.getLogger(__name__)
 _EVENT_LOCK_TTL = 30
 _NOTIFICATION_LOCK_TTL = 120
 _BRPOP_SECONDS = 5
+_REBUILD_SECONDS = 120
 
 
 async def run_pass(
@@ -236,14 +239,21 @@ async def main() -> None:
     A pass that delivers logs the count and those notification ids. A pass
     that delivers nothing is silent. A failed pass is logged, then the loop
     sleeps and continues. Redis, when it answers PING, waits on the event
-    list instead of the Postgres poll.
+    list instead of the Postgres poll. Redis queues are rebuilt from
+    Postgres on startup and every 120 seconds.
     """
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
+    await rebuild_queues()
+    last_rebuild = time.monotonic()
     while True:
         try:
+            now = time.monotonic()
+            if now - last_rebuild >= _REBUILD_SECONDS:
+                await rebuild_queues()
+                last_rebuild = now
             if redis_enabled() and await ping_redis():
                 waited = await wait_event_id(_BRPOP_SECONDS)
                 await run_pass(first_event_id=waited)

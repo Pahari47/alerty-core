@@ -1,9 +1,9 @@
 """Due-monitor sorted set. Empty REDIS_URL leaves this unused.
 
 ``sync_due`` and ``remove_due`` run after a successful Postgres commit.
-A Redis error is swallowed so the HTTP request still succeeds. Rebuild
-in a later slice repairs drift. Nothing here logs a ping token, ping key,
-or Redis URL.
+A Redis error is swallowed so the HTTP request still succeeds.
+``rebuild_queues`` restores this set from Postgres. Nothing here logs a
+ping token, ping key, or Redis URL.
 """
 
 from __future__ import annotations

@@ -7,6 +7,7 @@ Run it from backend-alertify as:
 
 import asyncio
 import logging
+import time
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
@@ -27,6 +28,7 @@ from alertify.locks import (
     report_lock_key,
 )
 from alertify.notifications.transport import Transport, default_transport
+from alertify.rebuild import rebuild_queues
 from alertify.redis import ping_redis, redis_enabled
 from alertify.reminders import (
     claim_due_reminder,
@@ -42,6 +44,7 @@ from alertify.reports import (
 )
 
 logger = logging.getLogger(__name__)
+_REBUILD_SECONDS = 120
 
 
 async def run_pass(now: datetime | None = None) -> int:
@@ -429,15 +432,22 @@ async def main() -> None:
     A pass that marks monitors logs the count and those monitor ids. A pass
     that marks nothing is silent. A failed overdue pass is logged. The report
     pass runs after that, then the down-reminder pass. A failure in either
-    email pass is logged and does not stop the loop. The loop then sleeps
-    and continues.
+    email pass is logged and does not stop the loop. Redis queues are
+    rebuilt from Postgres on startup and every 120 seconds. The loop then
+    sleeps and continues.
     """
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
+    await rebuild_queues()
+    last_rebuild = time.monotonic()
     while True:
         await run_once()
+        now = time.monotonic()
+        if now - last_rebuild >= _REBUILD_SECONDS:
+            await rebuild_queues()
+            last_rebuild = now
         await asyncio.sleep(settings.worker_poll_seconds)
 
 

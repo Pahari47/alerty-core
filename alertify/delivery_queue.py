@@ -2,6 +2,8 @@
 
 Producers LPUSH event ids after Postgres commit. Duplicate ids are allowed.
 Consumers must be idempotent. Redis errors after commit are swallowed.
+``alerty:events:queued`` and ``alerty:notifications:queued`` record ids
+already on those lists so rebuild does not grow the lists without bound.
 Nothing here logs a ping token, ping key, or Redis URL.
 """
 
@@ -22,6 +24,11 @@ from alertify.redis import get_redis, redis_enabled
 EVENTS_KEY = "alerty:events"
 NOTIFICATIONS_KEY = "alerty:notifications"
 RETRY_KEY = "alerty:retry"
+# Sets track ids already on the matching list so rebuild does not LPUSH the
+# same id again and grow the list without bound. Consumers stay idempotent
+# if a duplicate id is still delivered.
+EVENTS_QUEUED_KEY = "alerty:events:queued"
+NOTIFICATIONS_QUEUED_KEY = "alerty:notifications:queued"
 _DELIVERABLE = (EventType.MONITOR_DOWN.value, EventType.MONITOR_RECOVERED.value)
 
 logger = logging.getLogger(__name__)
@@ -29,12 +36,22 @@ logger = logging.getLogger(__name__)
 
 async def enqueue_event(event_id: uuid.UUID) -> None:
     """LPUSH one event id. Redis disabled or a Redis error is a no-op."""
-    await _lpush(EVENTS_KEY, event_id)
+    await _lpush(EVENTS_KEY, EVENTS_QUEUED_KEY, event_id)
 
 
 async def enqueue_notification(notification_id: uuid.UUID) -> None:
     """LPUSH one notification id. Redis disabled or a Redis error is a no-op."""
-    await _lpush(NOTIFICATIONS_KEY, notification_id)
+    await _lpush(NOTIFICATIONS_KEY, NOTIFICATIONS_QUEUED_KEY, notification_id)
+
+
+async def enqueue_event_once(event_id: uuid.UUID) -> None:
+    """LPUSH the event id only when it is not already marked queued."""
+    await _lpush_once(EVENTS_KEY, EVENTS_QUEUED_KEY, event_id)
+
+
+async def enqueue_notification_once(notification_id: uuid.UUID) -> None:
+    """LPUSH the notification id only when it is not already marked queued."""
+    await _lpush_once(NOTIFICATIONS_KEY, NOTIFICATIONS_QUEUED_KEY, notification_id)
 
 
 async def enqueue_retry(notification_id: uuid.UUID, next_attempt_at: datetime) -> None:
@@ -52,12 +69,12 @@ async def enqueue_retry(notification_id: uuid.UUID, next_attempt_at: datetime) -
 
 async def pop_event_id() -> uuid.UUID | None:
     """RPOP one event id. None when the list is empty."""
-    return await _rpop(EVENTS_KEY)
+    return await _rpop(EVENTS_KEY, EVENTS_QUEUED_KEY)
 
 
 async def pop_notification_id() -> uuid.UUID | None:
     """RPOP one notification id. None when the list is empty."""
-    return await _rpop(NOTIFICATIONS_KEY)
+    return await _rpop(NOTIFICATIONS_KEY, NOTIFICATIONS_QUEUED_KEY)
 
 
 async def wait_event_id(timeout_seconds: int) -> uuid.UUID | None:
@@ -72,7 +89,9 @@ async def wait_event_id(timeout_seconds: int) -> uuid.UUID | None:
     item = await client.brpop(EVENTS_KEY, timeout=timeout_seconds)
     if item is None:
         return None
-    return _as_uuid(item[1])
+    event_id = _as_uuid(item[1])
+    await client.srem(EVENTS_QUEUED_KEY, str(event_id))
+    return event_id
 
 
 async def move_due_retries(now: datetime) -> int:
@@ -88,6 +107,7 @@ async def move_due_retries(now: datetime) -> int:
         notification_id = _as_uuid(member)
         removed = await client.zrem(RETRY_KEY, str(notification_id))
         if removed:
+            await client.sadd(NOTIFICATIONS_QUEUED_KEY, str(notification_id))
             await client.lpush(NOTIFICATIONS_KEY, str(notification_id))
             moved += 1
     return moved
@@ -138,19 +158,37 @@ async def pending_notification_ids(
     return list(rows)
 
 
-async def _lpush(key: str, row_id: uuid.UUID) -> None:
+async def _lpush(key: str, queued_key: str, row_id: uuid.UUID) -> None:
     if not redis_enabled():
         return
     try:
         client = await get_redis()
         if client is None:
             return
-        await client.lpush(key, str(row_id))
+        member = str(row_id)
+        await client.sadd(queued_key, member)
+        await client.lpush(key, member)
     except Exception:
         logger.warning("Redis delivery enqueue failed")
 
 
-async def _rpop(key: str) -> uuid.UUID | None:
+async def _lpush_once(key: str, queued_key: str, row_id: uuid.UUID) -> None:
+    if not redis_enabled():
+        return
+    client = await get_redis()
+    if client is None:
+        return
+    member = str(row_id)
+    # List membership is the source of truth. A set entry without a list
+    # member must not hide a missing id after a crash between SADD and LPUSH.
+    if await client.lpos(key, member) is not None:
+        await client.sadd(queued_key, member)
+        return
+    await client.sadd(queued_key, member)
+    await client.lpush(key, member)
+
+
+async def _rpop(key: str, queued_key: str) -> uuid.UUID | None:
     if not redis_enabled():
         return None
     client = await get_redis()
@@ -159,7 +197,9 @@ async def _rpop(key: str) -> uuid.UUID | None:
     raw = await client.rpop(key)
     if raw is None:
         return None
-    return _as_uuid(raw)
+    row_id = _as_uuid(raw)
+    await client.srem(queued_key, str(row_id))
+    return row_id
 
 
 def _as_uuid(value: object) -> uuid.UUID:

@@ -1,6 +1,6 @@
 [Unit]
 Description=Alerty forwarder
-After=network.target postgresql.service
+After=network.target postgresql.service redis.service
 
 [Service]
 User=deploy

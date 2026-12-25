@@ -41,7 +41,7 @@ The API listens on port 8000. Ingest listens on port 8001. The worker notices a 
 
 ## Tests
 
-Start Postgres first, then:
+Start Postgres and Redis first, then:
 
 ```bash
 pytest

@@ -1,6 +1,6 @@
 [Unit]
 Description=Alerty worker
-After=network.target postgresql.service
+After=network.target postgresql.service redis.service
 
 [Service]
 User=deploy
